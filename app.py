@@ -325,7 +325,7 @@ function showToast(text, type){
 }
 </script>"""
 
-from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
+from urllib.parse import urlencode, urlparse, parse_qs, urlunparse, quote
 
 def redirect_with_msg(url: str, msg: str, msg_type: str = "success") -> RedirectResponse:
     """리다이렉트 URL에 토스트 메시지 파라미터를 추가."""
@@ -1024,7 +1024,7 @@ from fastapi import Form, Query, UploadFile, File
 
 
 @app.get("/admin/faq", response_class=HTMLResponse)
-async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Query(1)):
+async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Query(1), rsearch: str = Query("")):
     con = db()
     # active/source 컬럼 자동 추가 (구버전 DB 호환)
     try:
@@ -1102,6 +1102,10 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
     except sqlite3.OperationalError:
         rag_rows = []
     con.close()
+    # RAG 검색 필터링
+    if rsearch.strip():
+        _rs = rsearch.strip().lower()
+        rag_rows = [r for r in rag_rows if _rs in str(r[2]).lower() or _rs in str(r[3]).lower()]
     crawl_stats = crawl_stats_row[0] if crawl_stats_row else ""
     crawl_emb_info = ""
     if crawl_emb_row:
@@ -1175,19 +1179,20 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
         paged = items[start:start + PER_PAGE]
         if total_pages <= 1:
             return paged, ""
+        _crs = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
         nav_parts = []
         if cur_page > 1:
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page-1}&rpage={rpage}#crawl">&laquo; 이전</a>')
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page-1}&rpage={rpage}{_crs}#crawl">&laquo; 이전</a>')
         for p in range(1, total_pages + 1):
             if abs(p - cur_page) <= 3 or p == 1 or p == total_pages:
                 if p == cur_page:
                     nav_parts.append(f'<b style="padding:4px 8px;background:#1f3a5f;color:#fff;border-radius:4px">{p}</b>')
                 else:
-                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={p}&rpage={rpage}#crawl" style="padding:4px 8px">{p}</a>')
+                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={p}&rpage={rpage}{_crs}#crawl" style="padding:4px 8px">{p}</a>')
             elif nav_parts and nav_parts[-1] != "...":
                 nav_parts.append("...")
         if cur_page < total_pages:
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page+1}&rpage={rpage}#crawl">다음 &raquo;</a>')
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page+1}&rpage={rpage}{_crs}#crawl">다음 &raquo;</a>')
         nav_html = (
             f'<div style="text-align:center;margin:16px 0;font-size:13px">'
             f'<span style="color:#888;margin-right:12px">{total}건 중 {start+1}~{min(start+PER_PAGE, total)}</span>'
@@ -1203,7 +1208,8 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
     def esc(x):
         return _html.escape(str(x if x is not None else ""))
 
-    paged_manual, manual_nav = paginate(rows, page, base_url=f"/admin/faq?cpage={cpage}&rpage={rpage}", url_hash="#manual")
+    _mrs = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
+    paged_manual, manual_nav = paginate(rows, page, base_url=f"/admin/faq?cpage={cpage}&rpage={rpage}{_mrs}", url_hash="#manual")
 
     def _manual_tr(fid, q, a, act):
         status = "사용" if act else "미사용"
@@ -1241,17 +1247,20 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
             return paged, ""
         nav_parts = []
         if cur_page > 1:
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page-1}#rag">&laquo; 이전</a>')
+            _rs_param = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page-1}{_rs_param}#rag">&laquo; 이전</a>')
         for p in range(1, total_pages + 1):
             if abs(p - cur_page) <= 3 or p == 1 or p == total_pages:
+                _rs_param = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
                 if p == cur_page:
                     nav_parts.append(f'<b style="padding:4px 8px;background:#1f3a5f;color:#fff;border-radius:4px">{p}</b>')
                 else:
-                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={p}#rag" style="padding:4px 8px">{p}</a>')
+                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={p}{_rs_param}#rag" style="padding:4px 8px">{p}</a>')
             elif nav_parts and nav_parts[-1] != "...":
                 nav_parts.append("...")
         if cur_page < total_pages:
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page+1}#rag">다음 &raquo;</a>')
+            _rs_param = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page+1}{_rs_param}#rag">다음 &raquo;</a>')
         nav_html = (
             f'<div style="text-align:center;margin:16px 0;font-size:13px">'
             f'<span style="color:#888;margin-right:12px">{total}건 중 {start+1}~{min(start+PER_PAGE, total)}</span>'
@@ -1285,7 +1294,7 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
     ) or "<tr><td colspan=6 style='color:#888'>임베딩된 FAQ가 없습니다.</td></tr>"
 
     # 기본 탭 결정
-    default_tab = "rag" if retrieval_mode == "rag" else "manual"
+    default_tab = "rag" if (retrieval_mode == "rag" or rsearch.strip()) else "manual"
     mode_badge = ('[RAG 모드] ' if retrieval_mode == "rag" else '[FULL 모드] ')
     mode_badge_color = "#2980b9" if retrieval_mode == "rag" else "#e67e22"
 
@@ -1412,6 +1421,12 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
  <div id="searchResults" style="margin-top:12px"></div>
 </div>
 
+<form method="get" action="/admin/faq" style="margin:12px 0;display:flex;gap:8px">
+ <input type="hidden" name="rpage" value="1">
+ <input type="text" name="rsearch" value="{_html.escape(rsearch)}" placeholder="FAQ 검색 (질문/답변)" style="flex:1;padding:8px 12px;border:1px solid #bbb;border-radius:6px;font-size:14px">
+ <button class="btn" style="padding:8px 16px">검색</button>
+ {'<a href="/admin/faq#rag" class="btn" style="padding:8px 16px;background:#888;text-decoration:none;display:inline-block">초기화</a>' if rsearch.strip() else ''}
+</form>
 {rag_nav}
 <table><tr><th><input type='checkbox' id='ragAll'></th><th>#</th><th>source</th><th>질문</th><th>답변 (앞 80자)</th><th></th></tr>
 {rag_table_rows}
