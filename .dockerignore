@@ -1,0 +1,32 @@
+# DB (볼륨으로 마운트)
+chatbot.db
+chatbot.db.*
+*.db.bak*
+
+# 환경변수 (docker-compose에서 주입)
+.env
+
+# 모델 캐시 (볼륨으로 마운트)
+hf-cache/
+
+# CSV 원본 (업로드로 처리)
+*.csv
+!data/faq.csv
+
+# 개발 도구
+__pycache__/
+*.pyc
+.claude/
+venv/
+.DS_Store
+.git/
+
+# 테스트 스크립트
+test_*.py
+compare_*.py
+ask_test.py
+
+# 문서
+*.md
+!DEPLOY.md
+docs/

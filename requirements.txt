@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+anthropic
+python-dotenv
+python-multipart
+sentence-transformers
+numpy

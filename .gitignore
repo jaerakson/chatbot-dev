@@ -1,0 +1,53 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs / temp
+*.log
+*.tmp
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Secrets
+.env
+
+# Database
+chatbot.db
+chatbot.db-wal
+chatbot.db-shm
+chatbot.db.bak-*
+backups/
+
+# Workspace (하네스 팀 임시 작업 폴더)
+_workspace*/
+
+# HuggingFace model cache
+hf-cache/
+
+# FUSE hidden files
+.fuse_hidden*
+
+# Multi-agent backup
+CLAUDE.md.multiagent-bak
+
+# 런타임 캐시 — 로컬 경로·UUID 포함, git 추적 안 함
+cache/
+
+# 작업 데이터 — 사용자 사적 자료, git 추적 안 함 (폴더 구조 유지를 위해 .gitkeep만 추적)
+tasks/*
+!tasks/.gitkeep
+
+# 프로젝트 특화 교훈 — 작성자 사적 누적물, git 추적 안 함 (폴더만 유지)
+_local/*
+!_local/.gitkeep

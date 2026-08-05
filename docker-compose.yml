@@ -1,0 +1,21 @@
+version: "3.8"
+
+services:
+  chatbot:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/app/data            # DB + FAQ CSV 영속
+      - ./hf-cache:/root/.cache/huggingface  # KURE-v1 모델 캐시 영속
+    environment:
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
+      - DB_PATH=/app/data/chatbot.db
+      - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}  # 선택: 잔디/슬랙 웹훅 URL
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s  # KURE-v1 모델 다운로드/로드 대기
+    restart: unless-stopped
