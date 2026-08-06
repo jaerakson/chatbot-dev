@@ -60,3 +60,5 @@ python3 build_index.py --show                 # 임베딩 상태 확인
 |------|----------|------|------|
 | 2026-08-03 | 초기 구성 | 전체 | 하네스 신규 구축 (architect, rag-analyst, qa 3인 팀) |
 | 2026-08-04 | multi-agent-starter 잔여물 제거 | CLAUDE.md, _shared/, _templates/ | 미사용 파일 기반 오케스트레이션 정리 |
+| 2026-08-05 | 대화 기억 턴 수, 비용 한도, 토스트 UX, 임계값 설정 | app.py, 문서 | 관리자 설정 확장 |
+| 2026-08-06 | 하네스 재구성: claude-main 삭제, implementer 추가 | agents/, orchestrator | 실제 사용 패턴 반영 (architect→implementer→qa 파이프라인) |

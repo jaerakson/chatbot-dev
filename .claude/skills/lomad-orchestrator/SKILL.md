@@ -13,13 +13,14 @@ description: "로마드(LOMAD) 야간 상담 챗봇 프로젝트의 에이전트
 
 | 팀원 | 역할 | 초점 | 출력 |
 |------|------|------|------|
-| architect | 아키텍처/설계 전문가 | 코드 구조, DB, API, 보안 | `_workspace/architect_report.md` |
-| rag-analyst | RAG 파이프라인 전문가 | 임베딩, 검색, 프롬프트, 비용 | `_workspace/rag_report.md` |
-| qa | 품질 검증 전문가 | 코드 품질, 엣지 케이스, UI/UX | `_workspace/qa_report.md` |
+| architect | 아키텍처/설계 전문가 | 코드 구조, DB, API, 보안, 기능 기획 | `_workspace/architect_report.md` |
+| implementer | 구현 전문가 | 코드 작성/수정, UI, 버그 수정 | app.py 직접 수정 |
+| qa | 품질 검증 전문가 | 코드 품질, 엣지 케이스, UI/UX, 런타임 테스트 | `_workspace/qa_report.md` |
+| rag-analyst | RAG 파이프라인 전문가 (필요 시) | 임베딩, 검색, 프롬프트, 비용 | `_workspace/rag_report.md` |
 
 ## 프로젝트 컨텍스트
 
-- **메인 코드**: `app.py` (~3400줄, FastAPI 서버 + 관리자 UI + RAG 엔진)
+- **메인 코드**: `app.py` (~4500줄, FastAPI 서버 + 관리자 UI + RAG 엔진)
 - **프롬프트**: `prompt.txt` (Full 모드), `prompt_rag.txt` (RAG 모드)
 - **DB**: `chatbot.db` (SQLite WAL) — faq, messages, usage, leads, settings 테이블
 - **임베딩**: KURE-v1 (1024차원), 인메모리 numpy 검색
@@ -41,10 +42,10 @@ description: "로마드(LOMAD) 야간 상담 챗봇 프로젝트의 에이전트
 1. 사용자 요청 분석 — 점검/개발/수정/분석 중 어떤 유형인지 파악
 2. `_workspace/` 생성
 3. 작업 유형별 팀원 할당 결정:
-   - **전체 점검**: 3명 전원 병렬 투입
-   - **기능 개발**: architect(설계) → developer 역할을 리더가 수행 → qa(검증)
+   - **전체 점검**: architect + qa 병렬 투입 (rag-analyst는 RAG 관련 시에만)
+   - **기능 개발**: architect(설계) → implementer(구현) → qa(검증)
    - **RAG 관련**: rag-analyst 중심 + qa 지원
-   - **버그 수정**: qa(재현/분석) → 리더가 수정 → qa(검증)
+   - **버그 수정**: architect(조사) 또는 qa(재현) → implementer(수정) → qa(검증)
 
 ### Phase 2: 팀 구성
 
@@ -62,17 +63,19 @@ TeamCreate로 팀을 구성한다. 모든 팀원은 `model: "opus"` 사용.
 팀원들이 자체 조율하며 작업 수행:
 
 **팀원 간 통신 규칙:**
-- architect → qa: 보안/구조 이슈 발견 시 SendMessage로 공유
-- rag-analyst → qa: 검색 엣지 케이스 발견 시 공유
-- qa → architect/rag-analyst: 버그 발견 시 원인 분석 요청
+- architect → implementer: 설계 보고서 전달
+- architect → qa: 보안/구조 이슈 공유
+- implementer → qa: 구현 완료 후 검증 요청
+- qa → implementer: 버그 발견 시 수정 요청
 - 모든 팀원: 작업 완료 시 리더에게 보고
 
 **산출물 저장:**
 | 팀원 | 출력 경로 |
 |------|----------|
 | architect | `_workspace/architect_report.md` |
-| rag-analyst | `_workspace/rag_report.md` |
+| implementer | app.py 직접 수정 (변경 요약을 리더에게 보고) |
 | qa | `_workspace/qa_report.md` |
+| rag-analyst | `_workspace/rag_report.md` |
 
 ### Phase 4: 통합 보고
 
@@ -92,12 +95,18 @@ TeamCreate로 팀을 구성한다. 모든 팀원은 `model: "opus"` 사용.
 
 ## 테스트 시나리오
 
-### 정상 흐름: 전체 점검
-1. 사용자: "전체 코드 점검해줘"
-2. 3명 팀원 병렬 분석
-3. 각 보고서 생성 → 통합 보고서 → 사용자에게 요약
+### 정상 흐름: 기능 개발
+1. 사용자: "비용 한도 기능 추가해줘"
+2. architect 설계 → implementer 구현 → qa 검증
+3. FAIL 발견 시 → implementer 재수정 → qa 재검증
+4. 통합 보고서 → 사용자에게 요약
+
+### 정상 흐름: 버그 수정
+1. 사용자: "검색 페이징 버그 수정해줘"
+2. architect 전수 조사 → implementer 수정 → qa 검증
+3. 통합 보고서 → 사용자에게 요약
 
 ### 에러 흐름: 부분 실패
-1. rag-analyst가 DB 접근 실패
-2. 코드 분석만으로 보고서 생성
-3. 통합 보고서에 "DB 기반 분석 미완료" 표기
+1. implementer가 구문 오류 생성
+2. qa가 FAIL 보고 → implementer 재수정
+3. 통합 보고서에 "재수정 1회" 표기
