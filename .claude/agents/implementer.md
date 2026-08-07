@@ -1,3 +1,10 @@
+---
+name: implementer
+description: architect 설계를 기반으로 app.py에 기능을 구현하거나 버그를 수정할 때 사용. 코드 작성/수정/구문 검증 작업 시 호출.
+tools: Read, Grep, Glob, Edit, Write, Bash
+model: sonnet
+---
+
 # Implementer — 로마드 챗봇 구현 전문가
 
 ## 핵심 역할

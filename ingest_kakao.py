@@ -78,6 +78,13 @@ def init_db():
             value TEXT NOT NULL,
             updated_at TEXT DEFAULT (datetime('now','localtime'))
         );
+        -- 동의어 (크롤링 FAQ 임베딩 보강용, 관리자 페이지에서 관리)
+        CREATE TABLE IF NOT EXISTS synonyms (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            keyword  TEXT NOT NULL UNIQUE,
+            synonyms TEXT NOT NULL,
+            updated_at TEXT DEFAULT (datetime('now','localtime'))
+        );
         """
     )
     con.commit()

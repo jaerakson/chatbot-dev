@@ -250,8 +250,27 @@ def search_faq(utterance: str, top_k=None):
         top_k = get_rag_top_k()
     if INDEX["matrix"] is None or len(INDEX["ids"]) == 0:
         return []
+
+    # ── 쿼리 확장: 동의어 테이블에서 카테고리명 추가 ──
+    expanded = utterance
+    try:
+        con = db()
+        try:
+            syn_rows = con.execute("SELECT keyword, synonyms FROM synonyms ORDER BY keyword").fetchall()
+        finally:
+            con.close()
+        for keyword, synonyms in syn_rows:
+            for syn in synonyms.split():
+                if syn in utterance:
+                    expanded = f"{utterance} {keyword}"
+                    break
+            if expanded != utterance:
+                break
+    except Exception:
+        pass  # 동의어 테이블 없어도 정상 동작
+
     model = get_embed_model()
-    q_vec = model.encode([f"query: {utterance}"], normalize_embeddings=True)[0]
+    q_vec = model.encode([f"query: {expanded}"], normalize_embeddings=True)[0]
     scores = INDEX["matrix"] @ q_vec  # 코사인 유사도
     top_idx = np.argsort(scores)[::-1][:top_k]
     results = []
@@ -545,6 +564,19 @@ def load_system_prompt() -> str:
     con.close()
     return _DEFAULT_PROMPT
 
+def ensure_synonyms_table():
+    """synonyms 테이블이 없으면 자동 생성 (구버전 DB 호환)."""
+    con = db()
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS synonyms ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "keyword TEXT NOT NULL UNIQUE, "
+        "synonyms TEXT NOT NULL, "
+        "updated_at TEXT DEFAULT (datetime('now','localtime')))"
+    )
+    con.commit()
+    con.close()
+
 def load_rag_prompt() -> str:
     """RAG 모드용 정적 프롬프트 (역할·정책만, {FAQ} 없음)."""
     con = db()
@@ -748,6 +780,16 @@ def answer(user_id: str, utterance: str, mode_override: str = None) -> dict:
         system_blocks = [
             {"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}},
         ]
+
+    # RAG 히트가 있을 때, 이력 내 "정보 없음" 패턴 답변 제거 (LLM 반복 방지)
+    if route == "rag" and len(messages) > 1:
+        _fail_patterns = ("확인할 수 없습니다", "확인이 어렵", "정보는 현재", "FAQ에 없", "안내가 어렵")
+        cleaned = []
+        for msg in messages:
+            if msg["role"] == "assistant" and any(p in msg["content"] for p in _fail_patterns):
+                continue  # 실패 답변 제거
+            cleaned.append(msg)
+        messages = cleaned
 
     # Claude 호출
     cost_usd = 0.0
@@ -1950,6 +1992,36 @@ async def admin_faq_crawl_run():
         except (json.JSONDecodeError, ValueError):
             return {}
 
+    # ── 가격 표시·구간 헬퍼 ──
+    PRICE_BOUNDARIES = [50_0000, 100_0000, 200_0000, 300_0000, 500_0000, 1000_0000, 2000_0000]
+    MONTHLY_BOUNDARIES = [3_0000, 5_0000, 10_0000, 15_0000, 20_0000, 30_0000]
+
+    def fmt_wan(price):
+        """가격을 만원 단위 문자열로 변환"""
+        if price >= 1_0000_0000:
+            return f"{price // 1_0000_0000}억원" if price % 1_0000_0000 == 0 else f"{price / 1_0000_0000:.1f}억원"
+        if price >= 1_0000:
+            v = price // 1_0000
+            return f"{v}만원"
+        return f"{price:,}원"
+
+    def pick_price_ranges(products):
+        """카테고리 상품 가격 분포에서 의미 있는 (이하, 이상) 구간 반환"""
+        prices = sorted(p["price"] for p in products if p["price"] > 0)
+        if len(prices) < 2:
+            return [], []
+        lo_bounds = [b for b in PRICE_BOUNDARIES if sum(1 for pr in prices if pr <= b) >= 1 and b < prices[-1]]
+        hi_bounds = [b for b in PRICE_BOUNDARIES if sum(1 for pr in prices if pr >= b) >= 1 and b > prices[0]]
+        # 최대 2개씩 (분포 양 끝)
+        return lo_bounds[:2], hi_bounds[-2:]
+
+    def pick_monthly_ranges(products):
+        """m36 기반 월납입 의미 있는 구간 반환"""
+        vals = sorted(p["m36"] for p in products if p.get("m36") and p["m36"] > 0)
+        if len(vals) < 2:
+            return []
+        return [b for b in MONTHLY_BOUNDARIES if sum(1 for v in vals if v <= b) >= 1 and b < vals[-1]][:2]
+
     def extract_products(html_text):
         """SSR 페이지에서 상품 + 가격 + 할인 정보 추출"""
         product_blocks = re.findall(
@@ -1999,6 +2071,29 @@ async def admin_faq_crawl_run():
             })
         return products
 
+    def fetch_likes(product_ids):
+        """상세 페이지를 병렬 크롤링하여 상품별 좋아요 수 수집"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+        likes_map = {}
+
+        def _get_likes(pid):
+            try:
+                html = fetch(f"/shop/detail?product_id={pid}")
+                m = re.search(
+                    rf'product-id="{pid}"[^>]*aria-label="상품 좋아요"[^>]*>.*?like-count">(\d+)<',
+                    html, re.DOTALL
+                )
+                return pid, int(m.group(1)) if m else 0
+            except Exception:
+                return pid, 0
+
+        with ThreadPoolExecutor(max_workers=15) as pool:
+            futures = {pool.submit(_get_likes, pid): pid for pid in product_ids}
+            for f in as_completed(futures):
+                pid, cnt = f.result()
+                likes_map[pid] = cnt
+        return likes_map
+
     def extract_brands(html_text):
         """브랜드 페이지에서 브랜드 목록 추출"""
         brands = re.findall(
@@ -2016,6 +2111,17 @@ async def admin_faq_crawl_run():
     sale_products = []
     new_products = []
     best_products = []
+    pattern_faq_count = 0
+
+    # 동의어 로드 (FAQ 질문 보강용)
+    ensure_synonyms_table()
+    _syn_con = db()
+    _syn_rows = _syn_con.execute("SELECT keyword, synonyms FROM synonyms").fetchall()
+    _syn_con.close()
+    syn_map = {r[0]: r[1] for r in _syn_rows}
+    def _syn_suffix(name):
+        s = syn_map.get(name, "")
+        return f" ({s})" if s else ""
     start_time = _dt.now()
 
     try:
@@ -2103,6 +2209,16 @@ async def admin_faq_crawl_run():
             except Exception as e:
                 print(f"[크롤링/{cat_name} 오류] {e}")
 
+        # ━━━ 6.5 좋아요 수 병렬 수집 ━━━
+        unique_pids = list({p["id"] for p, _ in all_products})
+        print(f"[크롤링/좋아요] {len(unique_pids)}개 상품 좋아요 수집 시작...")
+        likes_map = fetch_likes(unique_pids)
+        liked_count = sum(1 for v in likes_map.values() if v > 0)
+        print(f"[크롤링/좋아요] 완료 — {liked_count}개 상품에 좋아요 존재")
+        # products에 likes 주입
+        for prod, _ in all_products:
+            prod["likes"] = likes_map.get(prod["id"], 0)
+
         # ━━━ 7. 할인 요약 FAQ 생성 ━━━
         discounted = [p for p in sale_products if p["discount"] > 0]
         if discounted:
@@ -2163,12 +2279,299 @@ async def admin_faq_crawl_run():
                 disc = f' ({p["discount"]}% 할인!)' if p["discount"] > 0 else ""
                 lines.append(f"· {bp}{p['name']}: {p['price']:,}원{disc} ({p['url']})")
             crawl_faqs.append((
-                f"{cat_name} 카테고리에는 어떤 상품이 있나요?",
+                f"{cat_name} 카테고리에는 어떤 상품이 있나요?{_syn_suffix(cat_name)}",
                 f"[{cat_name}] 카테고리 주요 상품 ({len(unique)}개 중 일부):\n\n"
                 + "\n".join(lines) + "\n\n"
                 f"전체 보기: https://lomad.co.kr/shop/?p_category_id="
                 f"{[c[0] for c in categories if c[1]==cat_name][0] if any(c[1]==cat_name for c in categories) else ''}"
             ))
+
+        # ━━━ 10.1~10.7 패턴 다양화 FAQ ━━━
+        cat_unique = {}
+        cat_id_map = {c[1]: c[0] for c in categories}
+        for cat_name, prods_raw in cat_summary.items():
+            unique = {p["id"]: p for p in prods_raw}
+            cat_unique[cat_name] = list(unique.values())
+
+        # 전체 중복제거 상품 목록
+        _all_unique_map = {}
+        for prod, cat in all_products:
+            if prod["id"] not in _all_unique_map:
+                _all_unique_map[prod["id"]] = prod
+        all_unique_products = list(_all_unique_map.values())
+
+        def _prod_line(p, show_discount=False, show_m36=False, show_likes=False):
+            bp = f'{p["brand"]} ' if p["brand"] else ""
+            extras = []
+            if show_likes and p.get("likes", 0) > 0:
+                extras.append(f'좋아요 {p["likes"]}개')
+            if show_discount and p["discount"] > 0:
+                extras.append(f'{p["discount"]}% 할인')
+            if show_m36 and p.get("m36") and p["m36"] > 0:
+                extras.append(f'월 {p["m36"]:,}원')
+            ext = f' ({", ".join(extras)})' if extras else ""
+            return f"· {bp}{p['name']}: {p['price']:,}원{ext} ({p['url']})"
+
+        def _cat_link(cat_name):
+            cid = cat_id_map.get(cat_name, "")
+            return f"https://lomad.co.kr/shop/?p_category_id={cid}"
+
+        pattern_faq_count = 0
+
+        # ── 10.1 카테고리별 가격순 (비싼/저렴한 TOP 5) ──
+        for cat_name, prods in cat_unique.items():
+            if len(prods) < 2:
+                continue
+            by_price = sorted(prods, key=lambda x: -x["price"])
+            # 가장 비싼
+            top5 = by_price[:5]
+            lines = [_prod_line(p) for p in top5]
+            rest = len(prods) - 5
+            if rest > 0:
+                lines.append(f"...외 {rest}개 상품")
+            crawl_faqs.append((
+                f"가장 비싼 {cat_name} 상품은?{_syn_suffix(cat_name)}",
+                f"[{cat_name}] 고가 상품 TOP {min(5, len(prods))}:\n\n"
+                + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+            ))
+            # 가장 저렴한
+            bottom5 = by_price[-5:][::-1]  # 저가순
+            bottom5 = sorted(bottom5, key=lambda x: x["price"])
+            lines = [_prod_line(p) for p in bottom5]
+            if rest > 0:
+                lines.append(f"...외 {rest}개 상품")
+            crawl_faqs.append((
+                f"가장 저렴한 {cat_name} 상품은?{_syn_suffix(cat_name)}",
+                f"[{cat_name}] 저가 상품 TOP {min(5, len(prods))}:\n\n"
+                + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+            ))
+            pattern_faq_count += 2
+
+        # ── 10.2 카테고리별 가격대 (이하/이상) ──
+        for cat_name, prods in cat_unique.items():
+            if len(prods) < 2:
+                continue
+            lo_bounds, hi_bounds = pick_price_ranges(prods)
+            for bound in lo_bounds:
+                matched = [p for p in prods if p["price"] <= bound]
+                if not matched:
+                    continue
+                matched.sort(key=lambda x: x["price"])
+                lines = [_prod_line(p) for p in matched[:5]]
+                if len(matched) > 5:
+                    lines.append(f"...외 {len(matched)-5}개 상품")
+                crawl_faqs.append((
+                    f"{fmt_wan(bound)} 이하 {cat_name} 추천{_syn_suffix(cat_name)}",
+                    f"[{cat_name}] {fmt_wan(bound)} 이하 상품 ({len(matched)}개):\n\n"
+                    + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+                ))
+                pattern_faq_count += 1
+            for bound in hi_bounds:
+                matched = [p for p in prods if p["price"] >= bound]
+                if not matched:
+                    continue
+                matched.sort(key=lambda x: -x["price"])
+                lines = [_prod_line(p) for p in matched[:5]]
+                if len(matched) > 5:
+                    lines.append(f"...외 {len(matched)-5}개 상품")
+                crawl_faqs.append((
+                    f"{fmt_wan(bound)} 이상 {cat_name} 상품{_syn_suffix(cat_name)}",
+                    f"[{cat_name}] {fmt_wan(bound)} 이상 상품 ({len(matched)}개):\n\n"
+                    + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+                ))
+                pattern_faq_count += 1
+
+        # ── 10.3 카테고리별 월납입 (m36 기준) ──
+        for cat_name, prods in cat_unique.items():
+            m36_prods = [p for p in prods if p.get("m36") and p["m36"] > 0]
+            if len(m36_prods) < 2:
+                continue
+            monthly_bounds = pick_monthly_ranges(m36_prods)
+            for bound in monthly_bounds:
+                matched = [p for p in m36_prods if p["m36"] <= bound]
+                if not matched:
+                    continue
+                matched.sort(key=lambda x: x["m36"])
+                lines = [_prod_line(p, show_m36=True) for p in matched[:5]]
+                if len(matched) > 5:
+                    lines.append(f"...외 {len(matched)-5}개 상품")
+                crawl_faqs.append((
+                    f"월 {fmt_wan(bound)} 이하로 이용할 수 있는 {cat_name}{_syn_suffix(cat_name)}",
+                    f"[{cat_name}] 36개월 기준 월 {fmt_wan(bound)} 이하 상품 ({len(matched)}개):\n\n"
+                    + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+                ))
+                pattern_faq_count += 1
+
+        # ── 10.4 카테고리별 할인율순 ──
+        for cat_name, prods in cat_unique.items():
+            disc_prods = [p for p in prods if p["discount"] > 0]
+            if not disc_prods:
+                continue
+            disc_prods.sort(key=lambda x: -x["discount"])
+            lines = [_prod_line(p, show_discount=True) for p in disc_prods[:5]]
+            if len(disc_prods) > 5:
+                lines.append(f"...외 {len(disc_prods)-5}개 상품")
+            crawl_faqs.append((
+                f"할인율 높은 {cat_name} 상품은?{_syn_suffix(cat_name)}",
+                f"[{cat_name}] 할인 상품 ({len(disc_prods)}개, 할인율순):\n\n"
+                + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+            ))
+            pattern_faq_count += 1
+
+        # ── 10.5 카테고리별 추천 ──
+        best_ids = {p["id"] for p in best_products}
+        for cat_name, prods in cat_unique.items():
+            if not prods:
+                continue
+            # BEST 교차 → 할인 우선 → 가격순 mix
+            recs = sorted(prods, key=lambda p: (
+                0 if p["id"] in best_ids else 1,
+                0 if p["discount"] > 0 else 1,
+                p["price"]
+            ))[:5]
+            lines = [_prod_line(p, show_discount=True, show_m36=True) for p in recs]
+            crawl_faqs.append((
+                f"{cat_name} 추천해주세요{_syn_suffix(cat_name)}",
+                f"[{cat_name}] 추천 상품:\n\n"
+                + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+            ))
+            pattern_faq_count += 1
+
+        # ── 10.6 브랜드별 (목록/가격순/할인) ──
+        brand_products = {}
+        for p in all_unique_products:
+            if p["brand"]:
+                brand_products.setdefault(p["brand"], []).append(p)
+        # 상품 2개 이상 브랜드, 상품 수 기준 상위 N개
+        # 현재 FAQ + 남은 개별 상품 FAQ 예상치로 상한 체크
+        estimated_individual = len(_all_unique_map)
+        if len(crawl_faqs) + estimated_individual > 350:
+            brand_limit = 10
+        else:
+            brand_limit = 20
+        eligible_brands = sorted(
+            [(b, ps) for b, ps in brand_products.items() if len(ps) >= 2],
+            key=lambda x: -len(x[1])
+        )[:brand_limit]
+
+        for brand_name, bprods in eligible_brands:
+            # B1. 상품 목록
+            by_price = sorted(bprods, key=lambda x: -x["price"])
+            lines = [_prod_line(p) for p in by_price[:5]]
+            if len(bprods) > 5:
+                lines.append(f"...외 {len(bprods)-5}개 상품")
+            crawl_faqs.append((
+                f"{brand_name} 상품 뭐가 있나요?",
+                f"[{brand_name}] 전체 상품 ({len(bprods)}개):\n\n"
+                + "\n".join(lines)
+            ))
+            # B2. 가격순 (저렴한)
+            bottom = sorted(bprods, key=lambda x: x["price"])[:5]
+            lines = [_prod_line(p) for p in bottom]
+            crawl_faqs.append((
+                f"{brand_name} 가장 저렴한 상품은?",
+                f"[{brand_name}] 저가순:\n\n" + "\n".join(lines)
+            ))
+            pattern_faq_count += 2
+            # B3. 할인 상품
+            disc = [p for p in bprods if p["discount"] > 0]
+            if disc:
+                disc.sort(key=lambda x: -x["discount"])
+                lines = [_prod_line(p, show_discount=True) for p in disc[:5]]
+                crawl_faqs.append((
+                    f"{brand_name} 할인 중인 상품은?",
+                    f"[{brand_name}] 할인 상품 ({len(disc)}개):\n\n" + "\n".join(lines)
+                ))
+                pattern_faq_count += 1
+
+        # ── 10.7 전체 가격순/월납입 ──
+        if len(all_unique_products) >= 2:
+            # C1. 전체 가장 비싼/저렴한
+            by_price = sorted(all_unique_products, key=lambda x: -x["price"])
+            top5 = by_price[:5]
+            lines = [_prod_line(p) for p in top5]
+            crawl_faqs.append((
+                "가장 비싼 상품은?",
+                f"전체 상품 중 고가 TOP 5:\n\n" + "\n".join(lines)
+                + "\n\n전체 보기: https://lomad.co.kr/shop"
+            ))
+            bottom5 = sorted(all_unique_products, key=lambda x: x["price"])[:5]
+            lines = [_prod_line(p) for p in bottom5]
+            crawl_faqs.append((
+                "가장 저렴한 상품은?",
+                f"전체 상품 중 저가 TOP 5:\n\n" + "\n".join(lines)
+                + "\n\n전체 보기: https://lomad.co.kr/shop"
+            ))
+            pattern_faq_count += 2
+
+            # C2. 전체 월납입
+            m36_all = [p for p in all_unique_products if p.get("m36") and p["m36"] > 0]
+            if len(m36_all) >= 2:
+                for bound in [3_0000, 5_0000]:
+                    matched = [p for p in m36_all if p["m36"] <= bound]
+                    if not matched:
+                        continue
+                    matched.sort(key=lambda x: x["m36"])
+                    lines = [_prod_line(p, show_m36=True) for p in matched[:5]]
+                    if len(matched) > 5:
+                        lines.append(f"...외 {len(matched)-5}개 상품")
+                    crawl_faqs.append((
+                        f"월 {fmt_wan(bound)} 이하 상품 추천",
+                        f"36개월 기준 월 {fmt_wan(bound)} 이하 전체 상품 ({len(matched)}개):\n\n"
+                        + "\n".join(lines) + "\n\n전체 보기: https://lomad.co.kr/shop"
+                    ))
+                    pattern_faq_count += 1
+
+        # ── 10.8 좋아요순 (인기순) ──
+        liked_all = [p for p in all_unique_products if p.get("likes", 0) > 0]
+
+        if liked_all:
+            # D1. 전체 좋아요 TOP
+            by_likes = sorted(liked_all, key=lambda x: -x["likes"])
+            top5 = by_likes[:5]
+            lines = [_prod_line(p, show_likes=True) for p in top5]
+            if len(liked_all) > 5:
+                lines.append(f"...외 {len(liked_all)-5}개 상품")
+            crawl_faqs.append((
+                "가장 인기 있는 상품은? 좋아요 많은 상품",
+                f"좋아요 기준 인기 상품 TOP {min(5, len(liked_all))}:\n\n"
+                + "\n".join(lines) + "\n\n전체 보기: https://lomad.co.kr/shop"
+            ))
+            pattern_faq_count += 1
+
+            # D2. 카테고리별 좋아요 TOP
+            for cat_name, prods in cat_unique.items():
+                liked_prods = [p for p in prods if p.get("likes", 0) > 0]
+                if len(liked_prods) < 2:
+                    continue
+                by_likes = sorted(liked_prods, key=lambda x: -x["likes"])
+                top5 = by_likes[:5]
+                lines = [_prod_line(p, show_likes=True) for p in top5]
+                if len(liked_prods) > 5:
+                    lines.append(f"...외 {len(liked_prods)-5}개 상품")
+                crawl_faqs.append((
+                    f"인기 있는 {cat_name} 상품은? 좋아요 많은 {cat_name}{_syn_suffix(cat_name)}",
+                    f"[{cat_name}] 좋아요 기준 인기 상품 TOP {min(5, len(liked_prods))}:\n\n"
+                    + "\n".join(lines) + f"\n\n전체 보기: {_cat_link(cat_name)}"
+                ))
+                pattern_faq_count += 1
+
+            # D3. 브랜드별 좋아요 TOP
+            for brand_name, bprods in eligible_brands:
+                liked_bprods = [p for p in bprods if p.get("likes", 0) > 0]
+                if len(liked_bprods) < 2:
+                    continue
+                by_likes = sorted(liked_bprods, key=lambda x: -x["likes"])
+                lines = [_prod_line(p, show_likes=True) for p in by_likes[:5]]
+                crawl_faqs.append((
+                    f"{brand_name} 인기 상품은? {brand_name} 좋아요 많은 상품",
+                    f"[{brand_name}] 좋아요 기준 인기 상품:\n\n" + "\n".join(lines)
+                ))
+                pattern_faq_count += 1
+
+        # ── FAQ 상한 체크 (400건 초과 시 브랜드 축소) ──
+        # 이미 생성 완료된 상태이므로 초과 시 로그만 출력
+        print(f"[크롤링/패턴FAQ] {pattern_faq_count}건 추가")
 
         # ━━━ 11. 개별 상품 FAQ 생성 (중복 제거) ━━━
         seen_ids = set()
@@ -2184,7 +2587,7 @@ async def admin_faq_crawl_run():
             tags = [category]
             if prod["discount"] > 0:
                 tags.append(f'{prod["discount"]}% 할인')
-            if prod["is_new"]:
+            if prod["is_new"] and category != "NEW 신상품":
                 tags.append("신상품")
             tag_str = " | ".join(tags)
 
@@ -2202,10 +2605,13 @@ async def admin_faq_crawl_run():
                     monthly_lines.append(f'{label} 월 {prod[key]:,}원')
             monthly_info = " / ".join(monthly_lines) if monthly_lines else "상세 페이지에서 확인"
 
+            likes_line = f'좋아요: {prod["likes"]}개\n' if prod.get("likes", 0) > 0 else ""
+
             crawl_faqs.append((
-                f'{brand_prefix}{prod["name"]} 가격이 얼마인가요?',
+                f'[{category}] {brand_prefix}{prod["name"]} 가격이 얼마인가요?{_syn_suffix(category)}',
                 f'[{tag_str}] {brand_prefix}{prod["name"]}\n'
                 f'{disc_line}'
+                f'{likes_line}'
                 f'BNPL 월납입: {monthly_info}\n'
                 f'상세페이지: {prod["url"]}'
             ))
@@ -2215,10 +2621,12 @@ async def admin_faq_crawl_run():
 
     elapsed = (_dt.now() - start_time).total_seconds()
 
-    if crawl_faqs:
+    if crawl_faqs and len(seen_ids) > 0:
         con = db()
         # 기존 crawl 삭제 (새 데이터로 교체되므로 보관 불필요)
         con.execute("DELETE FROM faq WHERE source='crawl'")
+        # 보관본의 오래된 임베딩 무효화 (질문 텍스트 변경 시 잔존 방지)
+        con.execute("UPDATE faq SET embedding = NULL WHERE source='_archived_crawl'")
         # 보관본 중 새 crawl과 동일한 질문은 제거 (중복 방지)
         new_questions = {q for q, _ in crawl_faqs}
         archived_dups = con.execute(
@@ -2237,11 +2645,11 @@ async def admin_faq_crawl_run():
         con.execute(
             "INSERT INTO settings (key, value, updated_at) VALUES ('last_crawl_stats', ?, datetime('now','localtime')) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            (f"총 {len(crawl_faqs)}건 (상품 {len(seen_ids)}개, 할인 {len([p for p in sale_products if p.get('discount',0)>0])}개) | {elapsed:.1f}초 소요",),
+            (f"총 {len(crawl_faqs)}건 (상품 {len(seen_ids)}개, 패턴 {pattern_faq_count}건, 할인 {len([p for p in sale_products if p.get('discount',0)>0])}개) | {elapsed:.1f}초 소요",),
         )
         con.commit()
         con.close()
-        print(f"[크롤링 완료] {len(crawl_faqs)}건 | 상품 {len(seen_ids)}개 | {elapsed:.1f}초")
+        print(f"[크롤링 완료] {len(crawl_faqs)}건 (패턴 {pattern_faq_count}건) | 상품 {len(seen_ids)}개 | {elapsed:.1f}초")
 
     # 크롤링 후 자동 임베딩 + 인덱스 리로드
     enc_cnt, enc_sec = encode_missing()
@@ -2757,7 +3165,6 @@ async def admin_rag_settings():
         no_emb = total_faq
     con.close()
     rebuild_result = get_setting("_rebuild_result", "")
-
     return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <title>RAG 설정 — 로마드(LOMAD)</title>
 <style>
@@ -2865,6 +3272,8 @@ async def admin_rag_settings():
  임베딩 동기화 ({no_emb}건 미완료)</button>
 </form>
 
+<p style="margin-top:16px"><a href="/admin/synonyms/manage">&rarr; 동의어 관리</a></p>
+
 <p style="margin-top:24px"><a href="/admin">&larr; 대시보드</a></p>
 {toast_html()}</body></html>"""
 
@@ -2971,6 +3380,324 @@ async def admin_sync_embeddings():
     reload_index()
     set_setting("_rebuild_result", f"{enc_cnt}건 동기화 완료 · {enc_sec:.1f}초 · 인덱스 {len(INDEX['ids'])}건")
     return redirect_with_msg("/admin/rag-settings", "임베딩 동기화 완료")
+
+
+# ── 동의어 관리 페이지 ────────────────────────────────────────────
+
+@app.get("/admin/synonyms/manage", response_class=HTMLResponse)
+async def admin_synonyms_manage_page():
+    ensure_synonyms_table()
+    _sc = db()
+    syn_list = _sc.execute("SELECT keyword, synonyms, updated_at FROM synonyms ORDER BY keyword").fetchall()
+    _sc.close()
+
+    syn_rows_html = ''.join(
+        f'<tr data-kw="{kw}"><td style="padding:6px 8px;font-weight:bold">{kw}</td>'
+        f'<td style="padding:6px 8px"><input type="text" value="{syn}" style="width:100%;padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:13px" data-syn-input></td>'
+        f'<td style="padding:6px 8px;white-space:nowrap"><button class="btn" style="padding:4px 10px;font-size:12px" onclick="saveSynonym(this)">저장</button> '
+        f'<button class="btn btn-danger" style="padding:4px 10px;font-size:12px" onclick="deleteSynonym(this)">삭제</button></td></tr>'
+        for kw, syn, _ in syn_list
+    ) if syn_list else '<tr><td colspan="3" style="padding:12px;color:#888;text-align:center">등록된 동의어가 없습니다. "동의어 빌드"를 실행해보세요.</td></tr>'
+
+    return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>동의어 관리 — 로마드(LOMAD)</title>
+<style>
+ body{{font-family:sans-serif;max-width:800px;margin:24px auto;padding:0 16px;color:#222}}
+ h2,h3{{color:#1f3a5f}} a{{color:#2456a6;text-decoration:none}}
+ .btn{{background:#1f3a5f;color:#fff;border:none;border-radius:6px;padding:10px 20px;cursor:pointer;font-size:14px;margin-right:8px}}
+ .btn-danger{{background:#c0392b}} .btn:disabled{{background:#999}}
+ .card{{background:#f4f6f8;border-radius:8px;padding:14px 18px;margin:8px 0}}
+ .info{{font-size:12px;color:#888}}
+ .section-title{{font-size:13px;font-weight:bold;color:#1f3a5f;border-bottom:2px solid #1f3a5f;padding-bottom:4px;margin:28px 0 12px}}
+</style></head><body>
+<h2>동의어 관리</h2>
+<p class="info">크롤링 FAQ 질문에 동의어를 추가하여 RAG 검색 정확도를 높입니다.<br>
+동의어는 다음 크롤링 실행 시 FAQ 질문에 자동 반영됩니다.</p>
+
+<div class="section-title">자동 빌드</div>
+<div style="margin:12px 0">
+ <button class="btn" id="synExtractBtn" onclick="extractSynonyms()" style="background:#2980b9">동의어 빌드</button>
+ <span class="info" style="margin-left:8px">Haiku 1회 호출 · 예상 비용 ~₩10</span>
+</div>
+<p class="info">크롤링 FAQ 상품 데이터 기반으로 카테고리별 동의어를 LLM이 자동 추출합니다.</p>
+<div id="synExtractResult" style="display:none;margin:12px 0">
+ <div class="card" style="padding:0;overflow:hidden">
+  <table style="width:100%;border-collapse:collapse;font-size:13px" id="synSuggestTable">
+   <thead><tr style="background:#e8ecf0"><th style="padding:8px;text-align:left">카테고리</th><th style="padding:8px;text-align:left">현재 동의어</th><th style="padding:8px;text-align:left">추천 동의어</th><th style="padding:8px;width:80px">액션</th></tr></thead>
+   <tbody id="synSuggestBody"></tbody>
+  </table>
+ </div>
+ <div style="text-align:right;margin:8px 0">
+  <span id="synExtractCost" class="info"></span>
+  <button class="btn" onclick="applyAllSynonyms()" style="margin-left:8px;background:#27ae60">전체 적용</button>
+ </div>
+</div>
+
+<div class="section-title">등록된 동의어</div>
+<div class="card" style="padding:0;overflow:hidden">
+<table style="width:100%;border-collapse:collapse;font-size:13px">
+ <thead><tr style="background:#e8ecf0"><th style="padding:8px;text-align:left">키워드</th><th style="padding:8px;text-align:left">동의어 (편집 가능)</th><th style="padding:8px;width:120px">액션</th></tr></thead>
+ <tbody id="synCurrentBody">
+  {syn_rows_html}
+ </tbody>
+</table>
+</div>
+
+<div class="section-title">수동 추가</div>
+<div style="display:flex;gap:8px;align-items:center;margin:8px 0">
+ <input type="text" id="synNewKw" placeholder="키워드" style="padding:6px 10px;border:1px solid #ccc;border-radius:4px;width:120px;font-size:13px">
+ <input type="text" id="synNewVal" placeholder="동의어 (공백 구분)" style="padding:6px 10px;border:1px solid #ccc;border-radius:4px;flex:1;font-size:13px">
+ <button class="btn" style="padding:6px 14px;font-size:13px" onclick="addSynonym()">추가</button>
+</div>
+
+<script>
+async function extractSynonyms(){{
+  var btn=document.getElementById('synExtractBtn');
+  btn.textContent='추출 중...';btn.disabled=true;
+  try{{
+    var r=await fetch('/admin/synonyms/extract',{{method:'POST'}});
+    var d=await r.json();
+    if(d.error){{showToast(d.error,'error');return;}}
+    document.getElementById('synExtractCost').textContent='비용: ₩'+d.cost_krw;
+    var tb=document.getElementById('synSuggestBody');tb.innerHTML='';
+    d.results.forEach(function(item){{
+      var tr=document.createElement('tr');
+      tr.dataset.keyword=item.keyword;tr.dataset.suggested=item.suggested;
+      var changed=item.changed;
+      tr.innerHTML='<td style="padding:6px 8px;font-weight:bold">'+item.keyword+'</td>'
+        +'<td style="padding:6px 8px;color:#888">'+(item.current||'(없음)')+'</td>'
+        +'<td style="padding:6px 8px"><input type="text" value="'+item.suggested+'" style="width:100%;padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:13px" data-sug-input></td>'
+        +'<td style="padding:6px 8px">'+(changed?'<button class="btn" style="padding:4px 10px;font-size:12px;background:#27ae60" onclick="applySingle(this)">적용</button>':'<span style="color:#888">-</span>')+'</td>';
+      tb.appendChild(tr);
+    }});
+    document.getElementById('synExtractResult').style.display='block';
+    showToast('동의어 추출 완료','success');
+  }}catch(e){{showToast('추출 실패: '+e,'error');}}
+  finally{{btn.textContent='동의어 빌드';btn.disabled=false;}}
+}}
+async function applySingle(btn){{
+  var tr=btn.closest('tr');
+  var kw=tr.dataset.keyword;
+  var syn=tr.querySelector('[data-sug-input]').value.trim();
+  if(!syn)return;
+  var r=await fetch('/admin/synonyms/apply',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw,synonyms:syn}})}});
+  var d=await r.json();
+  if(d.ok){{showToast(kw+' 적용 완료','success');btn.textContent='완료';btn.disabled=true;btn.style.background='#999';refreshCurrentTable();}}
+}}
+async function applyAllSynonyms(){{
+  var rows=document.querySelectorAll('#synSuggestBody tr');
+  var items=[];
+  rows.forEach(function(tr){{
+    var inp=tr.querySelector('[data-sug-input]');
+    if(inp&&inp.value.trim())items.push({{keyword:tr.dataset.keyword,synonyms:inp.value.trim()}});
+  }});
+  if(!items.length)return;
+  var r=await fetch('/admin/synonyms/apply-all',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{items:items}})}});
+  var d=await r.json();
+  if(d.ok){{showToast(d.count+'건 일괄 적용 완료','success');refreshCurrentTable();
+    rows.forEach(function(tr){{var b=tr.querySelector('button');if(b){{b.textContent='완료';b.disabled=true;b.style.background='#999';}}}});
+  }}
+}}
+async function saveSynonym(btn){{
+  var tr=btn.closest('tr');var kw=tr.dataset.kw;
+  var syn=tr.querySelector('[data-syn-input]').value.trim();
+  if(!syn)return;
+  var r=await fetch('/admin/synonyms/save',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw,synonyms:syn}})}});
+  var d=await r.json();
+  if(d.ok)showToast(kw+' 저장 완료','success');
+}}
+async function deleteSynonym(btn){{
+  var tr=btn.closest('tr');var kw=tr.dataset.kw;
+  if(!confirm(kw+' 동의어를 삭제할까요?'))return;
+  var r=await fetch('/admin/synonyms/delete',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw}})}});
+  var d=await r.json();
+  if(d.ok){{tr.remove();showToast(kw+' 삭제 완료','success');}}
+}}
+async function addSynonym(){{
+  var kw=document.getElementById('synNewKw').value.trim();
+  var syn=document.getElementById('synNewVal').value.trim();
+  if(!kw||!syn){{showToast('키워드와 동의어를 입력해주세요','error');return;}}
+  var r=await fetch('/admin/synonyms/save',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw,synonyms:syn}})}});
+  var d=await r.json();
+  if(d.ok){{showToast(kw+' 추가 완료','success');document.getElementById('synNewKw').value='';document.getElementById('synNewVal').value='';refreshCurrentTable();}}
+}}
+async function refreshCurrentTable(){{
+  var r=await fetch('/admin/synonyms');var list=await r.json();
+  var tb=document.getElementById('synCurrentBody');tb.innerHTML='';
+  if(!list.length){{tb.innerHTML='<tr><td colspan="3" style="padding:12px;color:#888;text-align:center">등록된 동의어가 없습니다.</td></tr>';return;}}
+  list.forEach(function(item){{
+    var tr=document.createElement('tr');tr.dataset.kw=item.keyword;
+    tr.innerHTML='<td style="padding:6px 8px;font-weight:bold">'+item.keyword+'</td>'
+      +'<td style="padding:6px 8px"><input type="text" value="'+item.synonyms+'" style="width:100%;padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:13px" data-syn-input></td>'
+      +'<td style="padding:6px 8px;white-space:nowrap"><button class="btn" style="padding:4px 10px;font-size:12px" onclick="saveSynonym(this)">저장</button> <button class="btn btn-danger" style="padding:4px 10px;font-size:12px" onclick="deleteSynonym(this)">삭제</button></td>';
+    tb.appendChild(tr);
+  }});
+}}
+</script>
+
+<p style="margin-top:24px"><a href="/admin">&larr; 대시보드</a> &nbsp;·&nbsp; <a href="/admin/rag-settings">RAG 설정</a></p>
+{toast_html()}</body></html>"""
+
+
+# ── 동의어 관리 API ──────────────────────────────────────────────
+
+@app.get("/admin/synonyms")
+async def admin_synonyms_list():
+    """등록된 동의어 목록 JSON 반환."""
+    ensure_synonyms_table()
+    con = db()
+    rows = con.execute("SELECT keyword, synonyms, updated_at FROM synonyms ORDER BY keyword").fetchall()
+    con.close()
+    return [{"keyword": r[0], "synonyms": r[1], "updated_at": r[2]} for r in rows]
+
+
+@app.post("/admin/synonyms/extract")
+async def admin_synonyms_extract():
+    """크롤링 FAQ DB에서 카테고리별 상품명을 읽고, LLM으로 동의어 후보를 추출."""
+    ensure_synonyms_table()
+    con = db()
+    # 크롤링 개별 상품 FAQ에서 카테고리·상품명 추출
+    rows = con.execute(
+        "SELECT question FROM faq WHERE source='crawl' AND question LIKE '[%]%가격이 얼마인가요?%'"
+    ).fetchall()
+    # 기존 동의어
+    existing = dict(con.execute("SELECT keyword, synonyms FROM synonyms").fetchall())
+    con.close()
+
+    if not rows:
+        return {"error": "크롤링 FAQ가 없습니다. 먼저 크롤링을 실행해주세요."}
+
+    # 카테고리별 상품명 파싱: "[오디오] 브랜드 상품명 가격이 얼마인가요?"
+    import re as _re
+    _real_cats = {"가구", "조명", "오디오", "가전", "리빙", "키친", "홈데코", "욕실"}
+    cat_products = {}
+    for (q,) in rows:
+        m = _re.match(r"\[([^\]]+)\]\s*(.+?)\s*가격이 얼마인가요", q)
+        if m:
+            cat = m.group(1)
+            if cat not in _real_cats:
+                continue
+            prod_name = m.group(2).strip()
+            cat_products.setdefault(cat, []).append(prod_name)
+
+    if not cat_products:
+        return {"error": "카테고리별 상품 데이터를 파싱할 수 없습니다."}
+
+    # LLM 프롬프트 구성
+    lines = []
+    for cat, prods in sorted(cat_products.items()):
+        sample = prods[:20]  # 카테고리당 최대 20개
+        lines.append(f"{cat}: {', '.join(sample)}")
+
+    prompt_text = (
+        "아래는 쇼핑몰의 카테고리별 상품 목록입니다.\n"
+        "각 카테고리를 고객이 검색할 때 사용할 수 있는 한국어 동의어/하위어/관련어를 추출해주세요.\n"
+        "- 브랜드명은 제외하고 상품 유형, 일반적인 호칭만 포함\n"
+        "- 각 카테고리당 5~10개 단어\n"
+        "- 반드시 JSON 형식으로만 응답: {\"카테고리\": \"동의어1 동의어2 ...\"}\n\n"
+        + "\n".join(lines)
+    )
+
+    try:
+        client = get_client()
+        resp = client.messages.create(
+            model="claude-haiku-4-5-20251001",
+            max_tokens=1024,
+            messages=[{"role": "user", "content": prompt_text}],
+        )
+        raw = resp.content[0].text
+        # 비용 계산
+        usd_to_krw = get_usd_to_krw()
+        prices = get_model_prices("claude-haiku-4-5-20251001")
+        pin, pout = prices
+        cost_usd = (resp.usage.input_tokens / 1_000_000 * pin
+                    + resp.usage.output_tokens / 1_000_000 * pout)
+        cost_krw = round(cost_usd * usd_to_krw, 1)
+
+        # JSON 파싱 (마크다운 코드블록 제거)
+        import json as _json
+        cleaned = _re.sub(r"```json?\s*|\s*```", "", raw).strip()
+        suggested = _json.loads(cleaned)
+
+        results = []
+        for cat in sorted(set(list(cat_products.keys()) + list(suggested.keys()))):
+            cur = existing.get(cat, "")
+            sug = suggested.get(cat, "")
+            results.append({
+                "keyword": cat,
+                "current": cur,
+                "suggested": sug,
+                "changed": sug != cur and sug != "",
+            })
+
+        return {"cost_krw": cost_krw, "results": results}
+
+    except Exception as e:
+        return {"error": f"LLM 호출 실패: {str(e)}"}
+
+
+@app.post("/admin/synonyms/apply")
+async def admin_synonyms_apply(request: Request):
+    """동의어 개별 적용 (UPSERT)."""
+    ensure_synonyms_table()
+    body = await request.json()
+    keyword = body.get("keyword", "").strip()
+    synonyms = body.get("synonyms", "").strip()
+    if not keyword or not synonyms:
+        return {"error": "keyword와 synonyms가 필요합니다."}
+    con = db()
+    con.execute(
+        "INSERT INTO synonyms (keyword, synonyms, updated_at) VALUES (?, ?, datetime('now','localtime')) "
+        "ON CONFLICT(keyword) DO UPDATE SET synonyms=excluded.synonyms, updated_at=excluded.updated_at",
+        (keyword, synonyms),
+    )
+    con.commit()
+    con.close()
+    return {"ok": True, "keyword": keyword}
+
+
+@app.post("/admin/synonyms/apply-all")
+async def admin_synonyms_apply_all(request: Request):
+    """동의어 일괄 적용."""
+    ensure_synonyms_table()
+    body = await request.json()
+    items = body.get("items", [])
+    con = db()
+    cnt = 0
+    for item in items:
+        kw = item.get("keyword", "").strip()
+        syn = item.get("synonyms", "").strip()
+        if kw and syn:
+            con.execute(
+                "INSERT INTO synonyms (keyword, synonyms, updated_at) VALUES (?, ?, datetime('now','localtime')) "
+                "ON CONFLICT(keyword) DO UPDATE SET synonyms=excluded.synonyms, updated_at=excluded.updated_at",
+                (kw, syn),
+            )
+            cnt += 1
+    con.commit()
+    con.close()
+    return {"ok": True, "count": cnt}
+
+
+@app.post("/admin/synonyms/save")
+async def admin_synonyms_save(request: Request):
+    """동의어 수동 저장."""
+    return await admin_synonyms_apply(request)
+
+
+@app.post("/admin/synonyms/delete")
+async def admin_synonyms_delete(request: Request):
+    """동의어 삭제."""
+    ensure_synonyms_table()
+    body = await request.json()
+    keyword = body.get("keyword", "").strip()
+    if not keyword:
+        return {"error": "keyword가 필요합니다."}
+    con = db()
+    con.execute("DELETE FROM synonyms WHERE keyword=?", (keyword,))
+    con.commit()
+    con.close()
+    return {"ok": True, "keyword": keyword}
 
 
 # ── Batch Q&A 추출 (Phase 3) ─────────────────────────────────────
@@ -3879,7 +4606,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1)):
 <a class="refresh" href="/admin">↻ 새로고침</a>
 <h2>상담 관리자 대시보드</h2>
 <p><a href="/admin/faq">⚙ FAQ 관리</a> &nbsp;·&nbsp; <a href="/admin/prompt">⚙ 프롬프트</a> &nbsp;·&nbsp;
-<a href="/admin/sync-prices">⚙ 가격 동기화</a> &nbsp;·&nbsp; <a href="/admin/rag-settings">⚙ RAG 설정</a> &nbsp;·&nbsp; <a href="/admin/batch-extract">⚙ Q&A 추출</a></p>
+<a href="/admin/sync-prices">⚙ 가격 동기화</a> &nbsp;·&nbsp; <a href="/admin/rag-settings">⚙ RAG 설정</a> &nbsp;·&nbsp; <a href="/admin/batch-extract">⚙ Q&A 추출</a> &nbsp;·&nbsp; <a href="/admin/synonyms/manage">⚙ 동의어</a></p>
 <div class="cards">
  <div class="card" onclick="location.href='/admin/history/messages'"><div class="n">{total}</div><div class="l">총 질문 수</div></div>
  <div class="card" onclick="location.href='/admin/history/users'"><div class="n">{users}</div><div class="l">상담 고객 수</div></div>
