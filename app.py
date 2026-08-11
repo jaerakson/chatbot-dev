@@ -18,13 +18,16 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
 import numpy as np
 from dotenv import load_dotenv
-from fastapi import FastAPI, Request
+from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse
+from starlette.middleware.base import BaseHTTPMiddleware
 
 # .env 파일에서 환경변수 로드 (app.py와 같은 폴더의 .env)
 load_dotenv()
@@ -43,6 +46,13 @@ MODEL_CATALOG = [
 ]
 _DEFAULT_PRICES = {m[1]: (m[2], m[3]) for m in MODEL_CATALOG}
 DEFAULT_MODEL = "claude-haiku-4-5-20251001"
+
+# ── QA 분석 백그라운드 상태 ──
+_QA_STOP_FLAGS = {}        # batch_id -> True면 중지 요청
+_QA_ACTIVE_THREADS = {}    # batch_id -> 실행 중 스레드
+_QA_RETRY_PROGRESS = {}    # batch_id -> {"total": N, "done": M} (재분석 진행)
+_QA_LOCK = threading.Lock()  # 위 dict들에 대한 동시 접근 보호
+_EMBED_LOCK = threading.Lock()  # 임베딩 모델 동시 접근 보호
 
 def get_usd_to_krw() -> float:
     """DB에서 환율을 읽는다. 없으면 기본값."""
@@ -85,10 +95,90 @@ def calc_cost(model: str, in_tok: int, out_tok: int, cache_write: int = 0, cache
 
 app = FastAPI(title="로마드 야간 상담 챗봇 (로컬)")
 
+# ── 웹 접근 인증 ──────────────────────────────────────────────────
+import secrets as _secrets
+WEB_PASSWORD    = os.environ.get("WEB_PASSWORD", "")
+_SESSION_TOKEN  = _secrets.token_hex(32)   # 서버 재시작 시 갱신
+_SESSION_COOKIE = "lomad_auth"
+_AUTH_SKIP      = {"/login", "/channeltalk", "/skill"}
+
+class _AuthMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request: Request, call_next):
+        if not WEB_PASSWORD:
+            return await call_next(request)
+        if request.url.path in _AUTH_SKIP:
+            return await call_next(request)
+        if request.cookies.get(_SESSION_COOKIE) == _SESSION_TOKEN:
+            return await call_next(request)
+        return RedirectResponse(f"/login?next={request.url.path}", status_code=303)
+
+app.add_middleware(_AuthMiddleware)
+
+
+@app.get("/login")
+async def login_page(next: str = "/"):
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>로마드 — 로그인</title>
+<style>
+ *{{box-sizing:border-box;margin:0;padding:0}}
+ body{{font-family:sans-serif;background:#b2c7da;display:flex;align-items:center;justify-content:center;min-height:100vh}}
+ .card{{background:#fff;border-radius:12px;padding:40px 36px;width:320px;box-shadow:0 4px 20px rgba(0,0,0,.15)}}
+ h2{{color:#1f3a5f;margin-bottom:24px;font-size:20px;text-align:center}}
+ input{{width:100%;padding:10px 12px;border:1px solid #bbb;border-radius:6px;font-size:15px;margin-bottom:16px}}
+ button{{width:100%;padding:11px;background:#1f3a5f;color:#fff;border:none;border-radius:6px;font-size:15px;cursor:pointer}}
+ .err{{color:#c0392b;font-size:13px;margin-bottom:12px;text-align:center}}
+</style></head><body>
+<div class="card">
+ <h2>🔒 로마드 관리</h2>
+ <form method="post" action="/login">
+  <input type="hidden" name="next" value="{next}">
+  <input type="password" name="password" placeholder="비밀번호" autofocus autocomplete="current-password">
+  <button type="submit">로그인</button>
+ </form>
+</div>
+</body></html>""")
+
+
+@app.post("/login")
+async def login_submit(request: Request):
+    form = await request.form()
+    pwd      = form.get("password", "")
+    next_url = form.get("next") or "/"
+    if not next_url.startswith("/"):
+        next_url = "/"
+    if pwd == WEB_PASSWORD:
+        resp = RedirectResponse(next_url, status_code=303)
+        resp.set_cookie(_SESSION_COOKIE, _SESSION_TOKEN,
+                        max_age=86400 * 7, httponly=True, samesite="lax")
+        return resp
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>로마드 — 로그인</title>
+<style>
+ *{{box-sizing:border-box;margin:0;padding:0}}
+ body{{font-family:sans-serif;background:#b2c7da;display:flex;align-items:center;justify-content:center;min-height:100vh}}
+ .card{{background:#fff;border-radius:12px;padding:40px 36px;width:320px;box-shadow:0 4px 20px rgba(0,0,0,.15)}}
+ h2{{color:#1f3a5f;margin-bottom:24px;font-size:20px;text-align:center}}
+ input{{width:100%;padding:10px 12px;border:1px solid #bbb;border-radius:6px;font-size:15px;margin-bottom:16px}}
+ button{{width:100%;padding:11px;background:#1f3a5f;color:#fff;border:none;border-radius:6px;font-size:15px;cursor:pointer}}
+ .err{{color:#c0392b;font-size:13px;margin-bottom:12px;text-align:center}}
+</style></head><body>
+<div class="card">
+ <h2>🔒 로마드 관리</h2>
+ <p class="err">비밀번호가 틀렸습니다.</p>
+ <form method="post" action="/login">
+  <input type="hidden" name="next" value="{next_url}">
+  <input type="password" name="password" placeholder="비밀번호" autofocus autocomplete="current-password">
+  <button type="submit">로그인</button>
+ </form>
+</div>
+</body></html>""", status_code=401)
+
+
 @app.on_event("startup")
 async def startup_load_index():
-    """서버 기동 시 FAG 임베딩 인덱스 로드."""
+    """서버 기동 시 FAG 임베딩 인덱스 + 임베딩 모델 로드."""
     reload_index()
+    get_embed_model()  # 임베딩 모델 미리 로드 (첫 요청 지연 방지)
     # 임베딩 없는 FAQ가 있으면 경고
     con = db()
     try:
@@ -110,6 +200,21 @@ async def startup_load_index():
     con.close()
     if missing:
         print(f"[경고] 임베딩 미완료 FAQ {missing}건 — python3 build_index.py 실행 필요")
+
+
+@app.on_event("startup")
+async def _cleanup_stale_qa_batches():
+    """서버 재시작 시 running 상태로 남은 QA 분석 배치를 stopped으로 변경."""
+    try:
+        con = db()
+        con.execute(
+            "UPDATE qa_analysis_batch SET status='stopped' WHERE status='running'"
+        )
+        con.commit()
+        con.close()
+    except Exception:
+        pass
+
 
 _client = None
 def get_client():
@@ -190,7 +295,8 @@ def reload_index():
     try:
         rows = con.execute(
             "SELECT id, question, answer, source, embedding FROM faq "
-            "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL"
+            "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL "
+            "AND source NOT LIKE '_archived_%'"
         ).fetchall()
     except sqlite3.OperationalError:
         rows = []
@@ -270,7 +376,8 @@ def search_faq(utterance: str, top_k=None):
         pass  # 동의어 테이블 없어도 정상 동작
 
     model = get_embed_model()
-    q_vec = model.encode([f"query: {expanded}"], normalize_embeddings=True)[0]
+    with _EMBED_LOCK:
+        q_vec = model.encode([f"query: {expanded}"], normalize_embeddings=True)[0]
     scores = INDEX["matrix"] @ q_vec  # 코사인 유사도
     top_idx = np.argsort(scores)[::-1][:top_k]
     results = []
@@ -593,8 +700,10 @@ def load_rag_prompt() -> str:
     con.close()
     return _RAG_PROMPT
 
-def _call_llm(active_model, system_blocks, messages, user_id, retrieval_mode=None):
+def _call_llm(active_model, system_blocks, messages, user_id, retrieval_mode=None, extra_system=None):
     """Claude API 호출 + usage 저장. (resp, raw_text, llm_ms) 반환."""
+    if extra_system:
+        system_blocks = system_blocks + [{"type": "text", "text": extra_system}]
     t0 = time.time()
     resp = get_client().messages.create(
         model=active_model, max_tokens=1024,
@@ -626,7 +735,7 @@ def _parse_llm_json(raw):
         pass
     return reply, priority, emergency
 
-def answer(user_id: str, utterance: str, mode_override: str = None) -> dict:
+def answer(user_id: str, utterance: str, mode_override: str = None, extra_system: str = None) -> dict:
     """챗봇 응답 생성. dict 반환: {"reply", "route", "search_score", "search_hits", "search_ms", "llm_ms", "total_ms", "retrieval_mode"}"""
     t_start = time.time()
     route = "full"
@@ -794,7 +903,7 @@ def answer(user_id: str, utterance: str, mode_override: str = None) -> dict:
     # Claude 호출
     cost_usd = 0.0
     try:
-        resp, raw, llm_ms = _call_llm(active_model, system_blocks, messages, user_id, retrieval_mode=retrieval_mode)
+        resp, raw, llm_ms = _call_llm(active_model, system_blocks, messages, user_id, retrieval_mode=retrieval_mode, extra_system=extra_system)
         cost_usd = calc_cost(
             active_model, resp.usage.input_tokens, resp.usage.output_tokens,
             getattr(resp.usage, "cache_creation_input_tokens", 0),
@@ -857,6 +966,144 @@ async def skill(request: Request):
         "template": {"outputs": [{"simpleText": {"text": result["reply"]}}]},
         "_meta": {**{k: v for k, v in result.items() if k != "reply"}, "usd_to_krw": get_usd_to_krw()},
     }
+
+# ── 채널톡 연동 ──────────────────────────────────────────────────
+_CT_KST = datetime.timezone(datetime.timedelta(hours=9))
+
+CT_ACCESS_KEY    = os.environ.get("CT_ACCESS_KEY", "")
+CT_ACCESS_SECRET = os.environ.get("CT_ACCESS_SECRET", "")
+CT_WEBHOOK_TOKEN = os.environ.get("CT_WEBHOOK_TOKEN", "")
+CT_BOT_NAME      = os.environ.get("CT_BOT_NAME", "로마드 야간봇")
+CT_NIGHT_START   = int(os.environ.get("CT_NIGHT_START", "18"))
+CT_NIGHT_END     = int(os.environ.get("CT_NIGHT_END", "9"))
+
+# Phase 3: 상담원 개입 감지
+_ct_manager_active: dict = {}   # chat_id → 마지막 상담원 메시지 시각
+CT_MANAGER_HOLD_SEC = 30 * 60   # 상담원 답변 후 30분간 봇 침묵
+
+# Phase 4: 중복 이벤트 방지
+_ct_seen: dict = {}             # message id → 수신 시각
+
+
+def ct_is_night() -> bool:
+    """봇 응답 시간대 여부. DB 설정 우선, 없으면 환경변수 기본값.
+    - start < end : 당일 내 구간 (예: 11~12시 → AND 조건)
+    - start > end : 자정을 넘는 구간 (예: 18~9시 → OR 조건)
+    """
+    h = datetime.datetime.now(tz=_CT_KST).hour
+    night_start = int(get_setting("ct_night_start", str(CT_NIGHT_START)))
+    night_end   = int(get_setting("ct_night_end",   str(CT_NIGHT_END)))
+    if night_start < night_end:
+        return night_start <= h < night_end   # 당일 구간
+    return h >= night_start or h < night_end  # 자정 넘는 구간
+
+
+def _ct_linkify(text: str) -> str:
+    """채널톡 text 블록용: 평문 URL → 마크다운 링크 변환 (클릭 가능하게)"""
+    # (https://...) → [링크 보기](https://...)
+    text = re.sub(r'\((https?://[^\s)]+)\)', r'[링크 보기](\1)', text)
+    # 나머지 bare URL (괄호·대괄호 뒤가 아닌 것) → [url](url)
+    text = re.sub(r'(?<![(\[])(https?://[^\s)]+)', r'[\1](\1)', text)
+    return text
+
+def ct_send(chat_id: str, text: str):
+    """채널톡 상담방에 봇 이름으로 메시지 전송 (Open API)"""
+    import urllib.request as _ur, urllib.parse as _up
+    url = (f"https://api.channel.io/open/v5/user-chats/{chat_id}/messages"
+           f"?botName={_up.quote(CT_BOT_NAME)}")
+    payload = json.dumps({"blocks": [{"type": "text", "value": _ct_linkify(text)}]}).encode()
+    req = _ur.Request(url, data=payload, method="POST", headers={
+        "Content-Type": "application/json",
+        "x-access-key": CT_ACCESS_KEY,
+        "x-access-secret": CT_ACCESS_SECRET,
+    })
+    try:
+        _ur.urlopen(req, timeout=10)
+    except Exception as e:
+        print(f"[채널톡 전송 오류] chat={chat_id}: {e}")
+
+
+def _ct_handle(chat_id: str, text: str):
+    """백그라운드: RAG 응답 생성 후 채널톡으로 전송"""
+    result = answer(f"ct_{chat_id}", text)
+    ct_send(chat_id, result["reply"])
+
+
+@app.post("/channeltalk")
+async def channeltalk_webhook(request: Request, background_tasks: BackgroundTasks):
+    body = await request.json()
+    # [디버그] 웹훅 페이로드 로깅 (필드명 검증 후 제거 예정)
+    print(f"[채널톡 웹훅] {json.dumps(body, ensure_ascii=False)[:500]}")
+
+    # 1) 웹훅 토큰 검증 (쿼리파라미터로 전달됨)
+    if CT_WEBHOOK_TOKEN and request.query_params.get("token") != CT_WEBHOOK_TOKEN:
+        return JSONResponse({"error": "invalid token"}, status_code=403)
+
+    entity = body.get("entity", {})
+
+    # Phase 3: 상담원 메시지 감지 → 침묵 타이머 갱신
+    # 채널톡은 event="push"로 모든 이벤트를 전송, chatType으로 유저챗만 필터
+    if entity.get("chatType") != "userChat":
+        return {"ok": True}
+    ptype = entity.get("personType")
+    if ptype == "manager":
+        _ct_manager_active[entity.get("chatId", "")] = time.time()
+        return {"ok": True}
+    if ptype != "user":
+        return {"ok": True}
+
+    text    = (entity.get("plainText") or "").strip()
+    chat_id = entity.get("chatId")
+    if not text or not chat_id:
+        return {"ok": True}
+
+    # Phase 4: 중복 이벤트 방지
+    msg_id = entity.get("id", "")
+    now = time.time()
+    if msg_id:
+        if msg_id in _ct_seen:
+            return {"ok": True}
+        _ct_seen[msg_id] = now
+        for k in [k for k, t in list(_ct_seen.items()) if now - t > 3600]:
+            _ct_seen.pop(k, None)
+
+    # 2) 야간에만 응답
+    if not ct_is_night():
+        return {"ok": True}
+
+    # Phase 3: 상담원 응대 중이면 침묵
+    last = _ct_manager_active.get(chat_id, 0)
+    if now - last < CT_MANAGER_HOLD_SEC:
+        return {"ok": True}
+
+    # Phase 2: 고객 이름/전화번호 저장
+    ct_user = body.get("refers", {}).get("user") or {}
+    user_name = ct_user.get("name", "")
+    if user_name and not get_chat_name(f"ct_{chat_id}"):
+        set_setting(f"chat_name:ct_{chat_id}", f"[채널톡] {user_name}")
+
+    # 채널톡 연락처 폼에서 수집된 전화번호 → 리드 저장
+    ct_phone_raw = (ct_user.get("mobileNumber") or ct_user.get("phoneNumber") or
+                    ct_user.get("phone") or "")
+    ct_phone = PHONE_RE.search(ct_phone_raw.replace("-", "").replace(" ", ""))
+    if not ct_phone:
+        ct_phone = PHONE_RE.search(ct_phone_raw)
+    if ct_phone:
+        phone_str = ct_phone.group()
+        con = db()
+        already = con.execute(
+            "SELECT 1 FROM leads WHERE user_id=? AND phone=?",
+            (f"ct_{chat_id}", phone_str)
+        ).fetchone()
+        con.close()
+        if not already:
+            save_lead(f"ct_{chat_id}", phone_str, f"[채널톡] {user_name}")
+            notify_staff("리드", f"ct_{chat_id}",
+                         f"채널톡 연락처 수집: {phone_str} ({user_name})")
+
+    # 3) 즉시 200 반환, LLM 호출은 백그라운드
+    background_tasks.add_task(_ct_handle, chat_id, text)
+    return {"ok": True}
 
 # ── 특정 사용자의 대화 이력 (채팅화면 복원용) ────────────────────
 @app.get("/history")
@@ -1080,6 +1327,10 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
             con.execute("ALTER TABLE faq ADD COLUMN source TEXT DEFAULT 'manual'")
         except sqlite3.OperationalError:
             pass
+        try:
+            con.execute("ALTER TABLE faq ADD COLUMN status TEXT DEFAULT 'approved'")
+        except sqlite3.OperationalError:
+            pass
         con.commit()
     manual_rows = con.execute(
         "SELECT id, question, answer, active FROM faq WHERE source='manual' ORDER BY id"
@@ -1139,6 +1390,7 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
         rag_rows = con.execute(
             "SELECT id, source, question, answer FROM faq "
             "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL "
+            "AND source NOT LIKE '_archived_%%' "
             "ORDER BY id"
         ).fetchall()
     except sqlite3.OperationalError:
@@ -2684,60 +2936,88 @@ async def admin_faq_csv():
 
 @app.post("/admin/faq/upload")
 async def admin_faq_upload(file: UploadFile = File(...)):
-    content = await file.read()
-    text = content.decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(text))
-    auto_backup("FAQ CSV 업로드")
-    con = db()
-    # 수동 FAQ(approved)만 교체 — crawl·pending은 보존, 임베딩 있는 건은 보관(RAG 유지)
-    con.execute("UPDATE faq SET source='_archived_manual' WHERE source='manual' AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL")
-    con.execute("DELETE FROM faq WHERE source='manual' AND (status='approved' OR status IS NULL)")
-    for row in reader:
-        active = int(row.get("active", 1)) if row.get("active", "").strip() else 1
-        con.execute(
-            "INSERT INTO faq (question, answer, active, source, status) VALUES (?, ?, ?, 'manual', 'approved')",
-            (row["question"].strip(), row["answer"].strip(), active),
-        )
-    con.commit()
-    con.close()
-    enc_cnt, enc_sec = encode_missing()
-    reload_index()
-    print(f"[CSV 업로드] 임베딩 {enc_cnt}건 · {enc_sec:.1f}초 → 인덱스 {len(INDEX['ids'])}건")
-    return redirect_with_msg("/admin/faq#manual", "CSV 업로드 완료 (덮어쓰기)")
+    try:
+        content = await file.read()
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                text = content.decode("cp949")
+            except UnicodeDecodeError:
+                return redirect_with_msg("/admin/faq#manual", "CSV 인코딩 오류: UTF-8 또는 CP949 파일만 지원합니다", "error")
+        reader = csv.DictReader(io.StringIO(text))
+        auto_backup("FAQ CSV 업로드")
+        con = db()
+        # 수동 FAQ(approved)만 교체 — crawl·pending은 보존, 임베딩 있는 건은 보관(RAG 유지)
+        con.execute("UPDATE faq SET source='_archived_manual' WHERE source='manual' AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL")
+        con.execute("DELETE FROM faq WHERE source='manual' AND (status='approved' OR status IS NULL)")
+        for row in reader:
+            q = (row.get("question") or "").strip()
+            a = (row.get("answer") or "").strip()
+            if not q or not a:
+                continue
+            active = int(row.get("active", 1)) if row.get("active", "").strip() else 1
+            con.execute(
+                "INSERT INTO faq (question, answer, active, source, status) VALUES (?, ?, ?, 'manual', 'approved')",
+                (q, a, active),
+            )
+        con.commit()
+        con.close()
+        enc_cnt, enc_sec = encode_missing()
+        reload_index()
+        print(f"[CSV 업로드] 임베딩 {enc_cnt}건 · {enc_sec:.1f}초 → 인덱스 {len(INDEX['ids'])}건")
+        return redirect_with_msg("/admin/faq#manual", "CSV 업로드 완료 (덮어쓰기)")
+    except Exception as e:
+        print(f"[CSV 업로드 오류] {e}")
+        return redirect_with_msg("/admin/faq#manual", f"CSV 업로드 실패: {e}", "error")
 
 
 @app.post("/admin/faq/upload-append")
 async def admin_faq_upload_append(file: UploadFile = File(...)):
     """CSV 추가 올리기 — 기존 FAQ 유지, 질문 텍스트 동일하면 스킵."""
-    content = await file.read()
-    text = content.decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(text))
-    con = db()
-    existing = {
-        r[0].strip()
-        for r in con.execute(
-            "SELECT question FROM faq WHERE source='manual' AND (status='approved' OR status IS NULL)"
-        ).fetchall()
-    }
-    added, skipped = 0, 0
-    for row in reader:
-        q = row["question"].strip()
-        if q in existing:
-            skipped += 1
-            continue
-        active = int(row.get("active", 1)) if row.get("active", "").strip() else 1
-        con.execute(
-            "INSERT INTO faq (question, answer, active, source, status) VALUES (?, ?, ?, 'manual', 'approved')",
-            (q, row["answer"].strip(), active),
-        )
-        existing.add(q)
-        added += 1
-    con.commit()
-    con.close()
-    enc_cnt, enc_sec = encode_missing()
-    reload_index()
-    print(f"[CSV 추가] {added}건 추가 · {skipped}건 스킵 · 임베딩 {enc_cnt}건 · {enc_sec:.1f}초")
-    return redirect_with_msg("/admin/faq#manual", "CSV 추가 업로드 완료")
+    try:
+        content = await file.read()
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                text = content.decode("cp949")
+            except UnicodeDecodeError:
+                return redirect_with_msg("/admin/faq#manual", "CSV 인코딩 오류: UTF-8 또는 CP949 파일만 지원합니다", "error")
+        reader = csv.DictReader(io.StringIO(text))
+        auto_backup("FAQ CSV 추가 업로드")
+        con = db()
+        existing = {
+            r[0].strip()
+            for r in con.execute(
+                "SELECT question FROM faq WHERE source='manual' AND (status='approved' OR status IS NULL)"
+            ).fetchall()
+        }
+        added, skipped = 0, 0
+        for row in reader:
+            q = (row.get("question") or "").strip()
+            a = (row.get("answer") or "").strip()
+            if not q or not a:
+                continue
+            if q in existing:
+                skipped += 1
+                continue
+            active = int(row.get("active", 1)) if row.get("active", "").strip() else 1
+            con.execute(
+                "INSERT INTO faq (question, answer, active, source, status) VALUES (?, ?, ?, 'manual', 'approved')",
+                (q, a, active),
+            )
+            existing.add(q)
+            added += 1
+        con.commit()
+        con.close()
+        enc_cnt, enc_sec = encode_missing()
+        reload_index()
+        print(f"[CSV 추가] {added}건 추가 · {skipped}건 스킵 · 임베딩 {enc_cnt}건 · {enc_sec:.1f}초")
+        return redirect_with_msg("/admin/faq#manual", "CSV 추가 업로드 완료")
+    except Exception as e:
+        print(f"[CSV 추가 업로드 오류] {e}")
+        return redirect_with_msg("/admin/faq#manual", f"CSV 추가 업로드 실패: {e}", "error")
 
 
 @app.post("/admin/faq/delete")
@@ -2767,11 +3047,13 @@ async def admin_rag_memory_status():
     con = db()
     db_count = con.execute(
         "SELECT COUNT(*) FROM faq "
-        "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL"
+        "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL "
+        "AND source NOT LIKE '_archived_%'"
     ).fetchone()[0]
     db_ids = {r[0] for r in con.execute(
         "SELECT id FROM faq "
-        "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL"
+        "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL "
+        "AND source NOT LIKE '_archived_%'"
     ).fetchall()}
     con.close()
 
@@ -2804,6 +3086,7 @@ async def admin_faq_rag_csv():
     rows = con.execute(
         "SELECT id, question, answer, source FROM faq "
         "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL "
+        "AND source NOT LIKE '_archived_%%' "
         "ORDER BY id"
     ).fetchall()
     con.close()
@@ -2823,29 +3106,39 @@ async def admin_faq_rag_csv():
 @app.post("/admin/faq/rag-upload")
 async def admin_faq_rag_upload(file: UploadFile = File(...)):
     """CSV에서 FAQ를 읽어 RAG 인덱스에 추가 (중복 질문 건너뜀)."""
-    content = await file.read()
-    text = content.decode("utf-8-sig")
-    reader = csv.DictReader(io.StringIO(text))
-    con = db()
-    existing = set(r[0] for r in con.execute("SELECT question FROM faq").fetchall())
-    added = 0
-    for row in reader:
-        q = row.get("question", "").strip()
-        a = row.get("answer", "").strip()
-        if q and a and q not in existing:
-            con.execute(
-                "INSERT INTO faq (question, answer, active, source, status) "
-                "VALUES (?, ?, 1, 'manual', 'approved')", (q, a)
-            )
-            existing.add(q)
-            added += 1
-    con.commit()
-    con.close()
-    if added > 0:
-        encode_missing()
-        reload_index()
-    print(f"[RAG CSV 업로드] {added}건 추가 → 인덱스 {len(INDEX['ids'])}건")
-    return redirect_with_msg("/admin/faq#rag", "RAG FAQ 업로드 완료")
+    try:
+        content = await file.read()
+        try:
+            text = content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            try:
+                text = content.decode("cp949")
+            except UnicodeDecodeError:
+                return redirect_with_msg("/admin/faq#rag", "CSV 인코딩 오류: UTF-8 또는 CP949 파일만 지원합니다", "error")
+        reader = csv.DictReader(io.StringIO(text))
+        con = db()
+        existing = set(r[0] for r in con.execute("SELECT question FROM faq").fetchall())
+        added = 0
+        for row in reader:
+            q = row.get("question", "").strip()
+            a = row.get("answer", "").strip()
+            if q and a and q not in existing:
+                con.execute(
+                    "INSERT INTO faq (question, answer, active, source, status) "
+                    "VALUES (?, ?, 1, 'manual', 'approved')", (q, a)
+                )
+                existing.add(q)
+                added += 1
+        con.commit()
+        con.close()
+        if added > 0:
+            encode_missing()
+            reload_index()
+        print(f"[RAG CSV 업로드] {added}건 추가 → 인덱스 {len(INDEX['ids'])}건")
+        return redirect_with_msg("/admin/faq#rag", "RAG FAQ 업로드 완료")
+    except Exception as e:
+        print(f"[RAG CSV 업로드 오류] {e}")
+        return redirect_with_msg("/admin/faq#rag", f"RAG CSV 업로드 실패: {e}", "error")
 
 
 @app.post("/admin/faq/rag-delete")
@@ -2880,7 +3173,8 @@ async def admin_faq_rag_delete_all():
     con = db()
     con.execute(
         "UPDATE faq SET embedding = NULL "
-        "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL"
+        "WHERE active=1 AND (status='approved' OR status IS NULL) AND embedding IS NOT NULL "
+        "AND source NOT LIKE '_archived_%'"
     )
     con.commit()
     con.close()
@@ -3156,6 +3450,8 @@ async def admin_rag_settings():
     rag_th = get_setting("rag_threshold", str(RAG_THRESHOLD))
     rag_top_k_val = get_setting("rag_top_k", str(RAG_TOP_K))
     cost_limit_th = get_setting("cost_limit_threshold", str(RAG_THRESHOLD))
+    ct_night_start_val = get_setting("ct_night_start", str(CT_NIGHT_START))
+    ct_night_end_val   = get_setting("ct_night_end",   str(CT_NIGHT_END))
     idx_count = len(INDEX["ids"])
     con = db()
     total_faq = con.execute("SELECT COUNT(*) FROM faq WHERE active=1").fetchone()[0]
@@ -3256,6 +3552,24 @@ async def admin_rag_settings():
  <button class="btn">임계값 저장</button>
 </form>
 
+<h3>채널톡 봇 운영 시간</h3>
+<form method="post" action="/admin/rag-settings/save-channeltalk" style="margin:12px 0">
+ <div class="card">
+  <label><b>응답 시작 시각</b>
+   <input type="number" name="ct_night_start" value="{ct_night_start_val}"
+          min="0" max="23" step="1" style="width:60px;margin-left:8px"> 시
+  </label>
+  <span class="info" style="margin-left:20px">~</span>
+  <label style="margin-left:20px"><b>응답 종료 시각</b>
+   <input type="number" name="ct_night_end" value="{ct_night_end_val}"
+          min="0" max="24" step="1" style="width:60px;margin-left:8px"> 시
+  </label>
+  <button class="btn" style="margin-left:16px">저장</button>
+  <p class="info" style="margin-top:8px">봇이 자동 응답하는 시간대. 예) 시작 18 · 종료 9 → 18시~익일 09시 응답.
+  시작=0, 종료=24 로 설정하면 24시간 응답.</p>
+ </div>
+</form>
+
 <h3>FAQ 전체 재임베딩</h3>
 <p class="info">임베딩 모델 교체, CSV 대량 적재 후, 또는 embedding 불일치 시 사용합니다. active FAQ 전체를 다시 인코딩합니다.</p>
 <form method="post" action="/admin/rebuild-index"
@@ -3343,6 +3657,22 @@ async def admin_save_thresholds(request: Request):
     set_setting("cost_limit_threshold", f"{cost_th:.2f}")
 
     return redirect_with_msg("/admin/rag-settings", "임계값 설정 저장 완료")
+
+
+@app.post("/admin/rag-settings/save-channeltalk")
+async def admin_save_channeltalk(request: Request):
+    form = await request.form()
+    try:
+        night_start = max(0, min(23, int(form.get("ct_night_start", CT_NIGHT_START))))
+    except (ValueError, TypeError):
+        night_start = CT_NIGHT_START
+    try:
+        night_end = max(0, min(24, int(form.get("ct_night_end", CT_NIGHT_END))))
+    except (ValueError, TypeError):
+        night_end = CT_NIGHT_END
+    set_setting("ct_night_start", str(night_start))
+    set_setting("ct_night_end", str(night_end))
+    return redirect_with_msg("/admin/rag-settings", "채널톡 운영 시간 저장 완료")
 
 
 @app.post("/admin/rebuild-index")
@@ -3904,44 +4234,99 @@ async def admin_batch_extract_upload(file: UploadFile = File(...)):
             [f"passage: {q}" for q in new_qs], normalize_embeddings=True, batch_size=32
         )
 
-        # 기존 approved 인덱스와 비교
+        # ── 4a. approved 인덱스 로드 (기존) ──
         reload_index()
-        duplicates = 0
+
+        # ── 4b. pending FAQ 임베딩 로드 ──
+        con = db()
+        pending_rows = con.execute(
+            "SELECT id, embedding FROM faq "
+            "WHERE status='pending' AND embedding IS NOT NULL"
+        ).fetchall()
+        con.close()
+
+        pending_matrix = None
+        if pending_rows:
+            pending_matrix = np.vstack([
+                np.frombuffer(r[1], dtype=np.float32) for r in pending_rows
+            ])
+
+        # ── 4c. 중복 체크 + pending 등록 ──
+        DUP_THRESHOLD = 0.9
+
+        dup_approved = 0    # approved와 중복
+        dup_pending = 0     # 기존 pending과 중복
+        dup_batch = 0       # 같은 배치 내 중복
         pending_added = 0
+        skipped = 0         # q/a 비어서 건너뜀
+
+        # 배치 내 중복 체크용 — 이미 추가한 벡터를 누적
+        batch_vecs = []     # list of numpy vectors
+
         con = db()
 
         for qa, vec in zip(all_qas, new_vecs):
             q = qa.get("question", "").strip()
             a = qa.get("answer", "").strip()
             if not q or not a:
+                skipped += 1
                 continue
 
-            # 유사도 체크
-            is_dup = False
+            dup_source = None  # 중복이면 어떤 경로인지
+
+            # 체크1: approved INDEX
             if INDEX["matrix"] is not None and len(INDEX["ids"]) > 0:
                 scores = INDEX["matrix"] @ vec
-                max_score = float(scores.max())
-                if max_score >= 0.9:
-                    is_dup = True
-                    duplicates += 1
+                if float(scores.max()) >= DUP_THRESHOLD:
+                    dup_source = "approved"
 
-            if not is_dup:
-                emb_bytes = vec.astype(np.float32).tobytes()
-                con.execute(
-                    "INSERT INTO faq (question, answer, active, source, status, embedding) "
-                    "VALUES (?, ?, 1, 'extracted', 'pending', ?)",
-                    (q, a, emb_bytes),
-                )
-                pending_added += 1
+            # 체크2: 기존 pending (체크1 통과 시에만)
+            if dup_source is None and pending_matrix is not None:
+                scores = pending_matrix @ vec
+                if float(scores.max()) >= DUP_THRESHOLD:
+                    dup_source = "pending"
+
+            # 체크3: 같은 배치 내 (체크1,2 통과 시에만)
+            if dup_source is None and batch_vecs:
+                batch_matrix = np.vstack(batch_vecs)
+                scores = batch_matrix @ vec
+                if float(scores.max()) >= DUP_THRESHOLD:
+                    dup_source = "batch"
+
+            if dup_source is not None:
+                if dup_source == "approved":
+                    dup_approved += 1
+                elif dup_source == "pending":
+                    dup_pending += 1
+                else:
+                    dup_batch += 1
+                continue
+
+            # 통과 → pending 등록 + 배치 벡터 누적
+            emb_bytes = vec.astype(np.float32).tobytes()
+            con.execute(
+                "INSERT INTO faq (question, answer, active, source, status, embedding) "
+                "VALUES (?, ?, 1, 'extracted', 'pending', ?)",
+                (q, a, emb_bytes),
+            )
+            batch_vecs.append(vec.reshape(1, -1))  # (1, 1024) shape
+            pending_added += 1
 
         con.commit()
         con.close()
+
+        # ── 결과 메시지 ──
         elapsed = time.time() - t0
+        duplicates_total = dup_approved + dup_pending + dup_batch
         result_msg = (
             f"청크 {len(chunks)}개 → Q&A {len(all_qas)}건 추출\n"
-            f"중복 폐기: {duplicates}건 (유사도 ≥0.9)\n"
+            f"중복 폐기: {duplicates_total}건 (유사도 >= 0.9)\n"
+            f"  - 기존 FAQ: {dup_approved}건\n"
+            f"  - 기존 대기: {dup_pending}건\n"
+            f"  - 배치 내: {dup_batch}건\n"
             f"pending 등록: {pending_added}건\n"
-            f"소요: {elapsed:.1f}초"
+            + (f"건너뜀(빈 값): {skipped}건\n" if skipped else "")
+            + f"소요: {elapsed:.1f}초"
         )
         set_setting("_batch_status", "완료")
         set_setting("_batch_result", result_msg)
@@ -4606,7 +4991,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1)):
 <a class="refresh" href="/admin">↻ 새로고침</a>
 <h2>상담 관리자 대시보드</h2>
 <p><a href="/admin/faq">⚙ FAQ 관리</a> &nbsp;·&nbsp; <a href="/admin/prompt">⚙ 프롬프트</a> &nbsp;·&nbsp;
-<a href="/admin/sync-prices">⚙ 가격 동기화</a> &nbsp;·&nbsp; <a href="/admin/rag-settings">⚙ RAG 설정</a> &nbsp;·&nbsp; <a href="/admin/batch-extract">⚙ Q&A 추출</a> &nbsp;·&nbsp; <a href="/admin/synonyms/manage">⚙ 동의어</a></p>
+<a href="/admin/sync-prices">⚙ 가격 동기화</a> &nbsp;·&nbsp; <a href="/admin/rag-settings">⚙ RAG 설정</a> &nbsp;·&nbsp; <a href="/admin/batch-extract">⚙ Q&A 추출</a> &nbsp;·&nbsp; <a href="/admin/synonyms/manage">⚙ 동의어</a> &nbsp;·&nbsp; <a href="/admin/qa-analysis">⚙ 품질 분석</a></p>
 <div class="cards">
  <div class="card" onclick="location.href='/admin/history/messages'"><div class="n">{total}</div><div class="l">총 질문 수</div></div>
  <div class="card" onclick="location.href='/admin/history/users'"><div class="n">{users}</div><div class="l">상담 고객 수</div></div>
@@ -5251,3 +5636,1249 @@ async def admin_user(id: str):
 <h3>{esc(get_chat_name(id)) + ' (' + esc(id) + ')' if get_chat_name(id) else esc(id)} 상담 내역</h3>
 {bubbles}
 {toast_html()}</body></html>"""
+
+
+# ── 상담 품질 분석 (QA Analysis) ─────────────────────────────────
+
+def _ensure_qa_analysis_tables():
+    """QA 분석 테이블 자동 생성 (없을 때만)."""
+    con = db()
+    con.execute("""CREATE TABLE IF NOT EXISTS qa_analysis (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        batch_id TEXT NOT NULL,
+        channel TEXT,
+        customer_name TEXT,
+        question TEXT NOT NULL,
+        counselor_answer TEXT,
+        bot_answer TEXT,
+        similarity TEXT,
+        similarity_reason TEXT,
+        search_score REAL,
+        route TEXT,
+        cost_usd REAL DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    )""")
+    con.execute("CREATE INDEX IF NOT EXISTS idx_qa_analysis_batch ON qa_analysis(batch_id)")
+    con.execute("""CREATE TABLE IF NOT EXISTS qa_analysis_batch (
+        batch_id TEXT PRIMARY KEY,
+        filename TEXT,
+        channel TEXT,
+        total_pairs INTEGER DEFAULT 0,
+        processed INTEGER DEFAULT 0,
+        status TEXT DEFAULT 'pending',
+        stats_json TEXT,
+        pairs_json TEXT,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    )""")
+    # 마이그레이션: 기존 테이블에 새 컬럼 추가
+    for col, default in [("pairs_json", "TEXT"), ("retry_total", "INTEGER DEFAULT 0"), ("retry_processed", "INTEGER DEFAULT 0")]:
+        try:
+            con.execute("SELECT %s FROM qa_analysis_batch LIMIT 1" % col)
+        except sqlite3.OperationalError:
+            con.execute("ALTER TABLE qa_analysis_batch ADD COLUMN %s %s" % (col, default))
+    con.commit()
+    con.close()
+
+
+def parse_counselor_qa(csv_text: str) -> list:
+    """CSV에서 고객 질문-상담사 답변 쌍을 추출.
+
+    반환: [{"customer_name": str, "question": str, "answer": str, "channel": str}, ...]
+
+    매칭 규칙:
+    - 연속된 customer 발화는 하나의 질문으로 합침 (멀티턴 질문)
+    - customer 뒤에 오는 첫 agent 발화(들)를 답변으로 합침
+    - 봇 발화는 이미 _parse_chat_csv에서 제외됨
+    """
+    lines = _parse_chat_csv(csv_text)
+    if not lines:
+        return []
+
+    # 채널 타입 감지 (헤더 기반)
+    reader = csv.reader(io.StringIO(csv_text))
+    header = next(reader)
+    header_lower = [h.strip().lower().replace("\ufeff", "") for h in header]
+    channel = "kakao" if ("채팅id" in header_lower or "채팅ID" in [h.strip() for h in header]) else "channeltalk"
+
+    # 고객명 추출
+    name_map = {}  # thread_id -> customer_name
+    reader2 = csv.reader(io.StringIO(csv_text))
+    header2 = next(reader2)
+    if channel == "kakao":
+        name_idx = next((i for i, h in enumerate(header_lower) if h == "고객명"), None)
+        id_idx = next((i for i, h in enumerate(header_lower) if "채팅" in h and "id" in h), None)
+        if name_idx is None or id_idx is None:
+            return []
+        for row in reader2:
+            if len(row) > max(name_idx, id_idx):
+                name_map.setdefault(row[id_idx].strip(), row[name_idx].strip())
+    else:
+        # 채널톡: 첫 번째 컬럼이 고객명
+        for row in reader2:
+            if len(row) > 0:
+                name_map.setdefault(row[0].strip(), row[0].strip())
+
+    # 스레드별 그룹핑
+    from collections import OrderedDict
+    threads = OrderedDict()
+    for tid, stype, content in lines:
+        threads.setdefault(tid, []).append((stype, content))
+
+    pairs = []
+    for tid, msgs in threads.items():
+        customer_name = name_map.get(tid, tid)
+        # 마스킹 적용 (mask 함수 존재 확인)
+        try:
+            customer_name = _ingest.mask(customer_name)
+        except Exception:
+            pass
+        i = 0
+        while i < len(msgs):
+            # customer 발화 수집
+            if msgs[i][0] != "customer":
+                i += 1
+                continue
+            q_parts = []
+            while i < len(msgs) and msgs[i][0] == "customer":
+                q_parts.append(msgs[i][1])
+                i += 1
+            # 바로 뒤 agent 발화 수집
+            a_parts = []
+            while i < len(msgs) and msgs[i][0] == "agent":
+                a_parts.append(msgs[i][1])
+                i += 1
+            if q_parts and a_parts:
+                pairs.append({
+                    "customer_name": customer_name,
+                    "question": "\n".join(q_parts),
+                    "answer": "\n".join(a_parts),
+                    "channel": channel,
+                })
+
+    return pairs
+
+
+def _answer_for_analysis(question: str) -> dict:
+    """QA 분석용 챗봇 답변 생성. 부수효과(메시지/리드/긴급) 없음.
+    반환: {"reply": str, "route": str, "search_score": float, "cost_usd": float}
+    """
+    retrieval_mode = get_setting("retrieval_mode", "rag")
+    active_model = get_active_model()
+    messages = [{"role": "user", "content": question}]
+    route = "full"
+    search_score = 0.0
+    cost_usd = 0.0
+
+    if retrieval_mode == "rag" and INDEX["matrix"] is not None:
+        results = search_faq(question)
+        search_score = results[0][0] if results else 0.0
+        _rag_th = get_rag_threshold()
+        _rag_top_k = get_rag_top_k()
+        hits_above = [(s, fid, q, a, src) for s, fid, q, a, src in results if s >= _rag_th]
+
+        if hits_above:
+            route = "rag"
+            knowledge_lines = []
+            for s, fid, q, a, src in hits_above[:_rag_top_k]:
+                tag = "[수동]" if src == "manual" else "[크롤링]"
+                knowledge_lines.append(f"{tag} Q: {q}\nA: {a}\n(유사도: {s:.2f})")
+            knowledge_text = "\n\n".join(knowledge_lines)
+            static_prompt = load_rag_prompt()
+            system_blocks = [
+                {"type": "text", "text": static_prompt, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": f"## 참고 지식 ({len(hits_above)}건)\n\n{knowledge_text}"},
+            ]
+        else:
+            route = "fallback"
+            static_prompt = load_rag_prompt()
+            system_blocks = [
+                {"type": "text", "text": static_prompt, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": "## 참고 지식\n해당 질문과 관련된 FAQ가 없습니다. "
+                 "\"해당 내용은 확인 후 안내드리겠습니다\"로 답하고 연락처를 요청하세요."},
+            ]
+    else:
+        system_text = load_system_prompt().replace("{FAQ}", load_faq_text())
+        system_blocks = [
+            {"type": "text", "text": system_text, "cache_control": {"type": "ephemeral"}},
+        ]
+
+    try:
+        resp = get_client().messages.create(
+            model=active_model, max_tokens=1024,
+            system=system_blocks,
+            messages=messages,
+        )
+        text_blocks = [b.text for b in resp.content if getattr(b, "type", None) == "text"]
+        raw = text_blocks[0].strip() if text_blocks else ""
+        reply, _, _ = _parse_llm_json(raw)
+        cost_usd = calc_cost(
+            active_model, resp.usage.input_tokens, resp.usage.output_tokens,
+            getattr(resp.usage, "cache_creation_input_tokens", 0),
+            getattr(resp.usage, "cache_read_input_tokens", 0))
+        save_usage("_qa_analysis", active_model,
+            resp.usage.input_tokens, resp.usage.output_tokens,
+            getattr(resp.usage, "cache_creation_input_tokens", 0),
+            getattr(resp.usage, "cache_read_input_tokens", 0),
+            retrieval_mode="qa_analysis")
+    except Exception as e:
+        reply = f"[오류] {e}"
+        route = "error"
+
+    return {"reply": reply, "route": route, "search_score": search_score, "cost_usd": cost_usd}
+
+
+SIMILARITY_PROMPT = """두 답변의 내용이 실질적으로 같은 안내를 하는지 판단하세요.
+
+## 판단 기준
+- "same": 핵심 정보(가격, 정책, 절차, 연락처 등)가 동일하고 결론이 같다
+- "similar": 핵심 정보는 대체로 같지만, 일부 세부사항(표현 방식, 부가 안내)이 다르다
+- "different": 핵심 정보나 결론이 다르다 (예: 다른 가격, 다른 정책, 다른 절차 안내)
+
+## 주의
+- 말투, 어조, 인사말 차이는 무시하세요
+- "확인 후 안내드리겠습니다" 같은 회피 답변은 구체적 답변과 "different"로 판단하세요
+- 연락처 요청 여부 차이만으로는 "different"로 판단하지 마세요
+
+## 상담사 답변
+{counselor_answer}
+
+## 챗봇 답변
+{bot_answer}
+
+## 출력 (JSON만, 다른 텍스트 없이)
+{{"similarity": "same|similar|different", "reason": "판단 이유 1줄"}}"""
+
+
+def _judge_similarity(counselor_answer: str, bot_answer: str):
+    """유사성 판단. (similarity, reason, cost_usd) 반환."""
+    active_model = get_active_model()
+    prompt = SIMILARITY_PROMPT.format(
+        counselor_answer=counselor_answer,
+        bot_answer=bot_answer
+    )
+    try:
+        resp = get_client().messages.create(
+            model=active_model, max_tokens=200,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        raw = resp.content[0].text.strip()
+        m = re.search(r'\{.*\}', raw, re.DOTALL)
+        data = json.loads(m.group()) if m else {}
+        similarity = data.get("similarity", "different")
+        reason = data.get("reason", "")
+        cost = calc_cost(
+            active_model, resp.usage.input_tokens, resp.usage.output_tokens,
+            getattr(resp.usage, "cache_creation_input_tokens", 0),
+            getattr(resp.usage, "cache_read_input_tokens", 0))
+        save_usage("_qa_analysis", active_model,
+            resp.usage.input_tokens, resp.usage.output_tokens,
+            getattr(resp.usage, "cache_creation_input_tokens", 0),
+            getattr(resp.usage, "cache_read_input_tokens", 0),
+            retrieval_mode="qa_analysis_judge")
+        return similarity, reason, cost
+    except Exception as e:
+        return "error", str(e), 0.0
+
+
+def _process_single_pair(batch_id, pair):
+    """단일 QA 쌍 처리. 각 worker 스레드에서 호출. DB 쓰기 없이 결과만 반환."""
+    bot_result = _answer_for_analysis(pair["question"])
+    similarity, reason, judge_cost = _judge_similarity(
+        pair["answer"], bot_result["reply"]
+    )
+    item_cost = bot_result["cost_usd"] + judge_cost
+    return {
+        "customer_name": pair["customer_name"],
+        "question": pair["question"],
+        "channel": pair.get("channel", ""),
+        "counselor_answer": pair["answer"],
+        "bot_answer": bot_result["reply"],
+        "similarity": similarity,
+        "reason": reason,
+        "search_score": bot_result["search_score"],
+        "route": bot_result["route"],
+        "cost_usd": item_cost,
+    }
+
+
+def _run_qa_batch(batch_id, pairs, start_index=0):
+    """백그라운드에서 QA 배치 분석 실행.
+
+    Args:
+        batch_id: 배치 ID
+        pairs: 전체 QA 쌍 리스트
+        start_index: 이어가기 시 시작 위치 (이미 처리된 건수)
+    """
+    MAX_WORKERS = 5
+    stats = {"same": 0, "similar": 0, "different": 0, "error": 0}
+    total_cost = 0.0
+    processed = start_index
+    total = len(pairs)
+    t0 = time.time()
+
+    # 이어가기 시: 기존 통계 로드
+    if start_index > 0:
+        con = db()
+        existing = con.execute(
+            "SELECT similarity, cost_usd FROM qa_analysis WHERE batch_id=?",
+            (batch_id,)
+        ).fetchall()
+        con.close()
+        for sim, cost in existing:
+            stats[sim] = stats.get(sim, 0) + 1
+            total_cost += (cost or 0.0)
+
+    remaining_pairs = pairs[start_index:]
+
+    try:
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            CHUNK_SIZE = MAX_WORKERS * 2  # 10건씩 제출
+
+            for chunk_start in range(0, len(remaining_pairs), CHUNK_SIZE):
+                # 중지 체크
+                with _QA_LOCK:
+                    if _QA_STOP_FLAGS.get(batch_id, False):
+                        break
+
+                chunk = remaining_pairs[chunk_start:chunk_start + CHUNK_SIZE]
+                futures = {
+                    executor.submit(_process_single_pair, batch_id, pair): pair
+                    for pair in chunk
+                }
+
+                for future in as_completed(futures):
+                    # 매 건 완료 시 중지 체크
+                    with _QA_LOCK:
+                        if _QA_STOP_FLAGS.get(batch_id, False):
+                            for f in futures:
+                                f.cancel()
+                            break
+
+                    try:
+                        result = future.result()
+                    except Exception as e:
+                        print("[QA분석] pair 처리 오류: %s" % e)
+                        result = {
+                            "customer_name": futures[future].get("customer_name", ""),
+                            "question": futures[future].get("question", ""),
+                            "channel": futures[future].get("channel", ""),
+                            "counselor_answer": futures[future].get("answer", ""),
+                            "bot_answer": "[오류] %s" % e,
+                            "similarity": "error",
+                            "reason": str(e),
+                            "search_score": 0.0,
+                            "route": "error",
+                            "cost_usd": 0.0,
+                        }
+
+                    # DB 저장 (직렬 — 메인 루프 스레드에서만)
+                    processed += 1
+                    stats[result["similarity"]] = stats.get(result["similarity"], 0) + 1
+                    total_cost += result["cost_usd"]
+
+                    con = db()
+                    con.execute(
+                        "INSERT INTO qa_analysis (batch_id, channel, customer_name, question, "
+                        "counselor_answer, bot_answer, similarity, similarity_reason, "
+                        "search_score, route, cost_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (batch_id, result["channel"], result["customer_name"],
+                         result["question"], result["counselor_answer"],
+                         result["bot_answer"], result["similarity"], result["reason"],
+                         result["search_score"], result["route"], result["cost_usd"]))
+                    con.execute(
+                        "UPDATE qa_analysis_batch SET processed=? WHERE batch_id=?",
+                        (processed, batch_id))
+                    con.commit()
+                    con.close()
+
+                else:
+                    # for-else: break 없이 정상 완료 → 다음 chunk로
+                    continue
+                break  # inner for가 break된 경우 outer for도 break
+
+    except Exception as e:
+        print("[QA분석] 배치 오류: %s" % e)
+
+    # 최종 상태 결정
+    with _QA_LOCK:
+        stopped = _QA_STOP_FLAGS.pop(batch_id, False)
+        _QA_ACTIVE_THREADS.pop(batch_id, None)
+
+    if stopped:
+        final_status = "stopped"
+    elif processed >= total:
+        final_status = "done"
+    else:
+        final_status = "error"
+
+    # 통계 저장
+    match_rate = (stats["same"] + stats["similar"]) / total * 100 if total else 0
+    stats_summary = {
+        "same": stats["same"],
+        "similar": stats["similar"],
+        "different": stats["different"],
+        "error": stats["error"],
+        "total": total,
+        "match_rate": round(match_rate, 1),
+        "total_cost_usd": round(total_cost, 4),
+        "elapsed_sec": round(time.time() - t0, 1),
+    }
+    con = db()
+    con.execute(
+        "UPDATE qa_analysis_batch SET status=?, processed=?, stats_json=? WHERE batch_id=?",
+        (final_status, processed, json.dumps(stats_summary, ensure_ascii=False), batch_id))
+    con.commit()
+    con.close()
+    print("[QA분석] batch=%s %s: %s" % (batch_id, final_status, stats_summary))
+
+
+@app.get("/admin/qa-analysis", response_class=HTMLResponse)
+async def admin_qa_analysis(request: Request):
+    """상담 품질 분석 -- 업로드 폼 + 배치 목록."""
+    _ensure_qa_analysis_tables()
+    def esc(x):
+        return _html.escape(str(x)) if x else ""
+
+    con = db()
+    batches = con.execute(
+        "SELECT batch_id, filename, channel, total_pairs, processed, status, stats_json, created_at "
+        "FROM qa_analysis_batch ORDER BY created_at DESC LIMIT 20"
+    ).fetchall()
+    con.close()
+
+    batch_rows = ""
+    for b in batches:
+        bid, fname, ch, total, proc, status, stats_json, created = b
+        status_label = {"pending": "대기", "running": "진행중 (%d/%d)" % (proc, total),
+                        "done": "완료", "error": "오류",
+                        "stopped": "중지됨 (%d/%d)" % (proc, total)}.get(status, status)
+        status_color = {"pending": "#888", "running": "#2980b9",
+                        "done": "#27ae60", "error": "#c0392b",
+                        "stopped": "#e67e22"}.get(status, "#333")
+
+        # 액션 버튼
+        actions = ""
+        if status == "running":
+            link = '<a href="/admin/qa-analysis/result/%s">%s</a>' % (esc(bid), esc(bid))
+            actions = (
+                '<form action="/admin/qa-analysis/stop/%s" method="post" style="display:inline">'
+                '<button type="submit" class="btn-sm" style="background:#c0392b;color:#fff;border:none;'
+                'border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px">'
+                '중지</button></form>' % esc(bid)
+            )
+        elif status == "stopped":
+            link = '<a href="/admin/qa-analysis/result/%s">%s</a>' % (esc(bid), esc(bid))
+            actions = (
+                '<form action="/admin/qa-analysis/resume/%s" method="post" style="display:inline">'
+                '<button type="submit" class="btn-sm" style="background:#27ae60;color:#fff;border:none;'
+                'border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px">'
+                '이어가기</button></form>' % esc(bid)
+            )
+        elif status == "done":
+            link = '<a href="/admin/qa-analysis/result/%s">%s</a>' % (esc(bid), esc(bid))
+        else:
+            link = esc(bid)
+
+        # 삭제 버튼 (running 아닌 경우만)
+        if status != "running":
+            actions += (
+                ' <form action="/admin/qa-analysis/delete/%s" method="post" style="display:inline">'
+                '<button type="submit" class="btn-sm" style="background:#888;color:#fff;border:none;'
+                'border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px"'
+                ' onclick="return confirm(\'이 분석 결과를 삭제할까요?\')">삭제</button></form>' % esc(bid)
+            )
+
+        batch_rows += (
+            "<tr><td>%s</td><td>%s</td><td>%s</td>"
+            "<td>%d</td><td style='color:%s;font-weight:bold'>%s</td>"
+            "<td>%s</td><td>%s</td></tr>"
+            % (link, esc(fname), esc(ch or '-'), total, status_color, status_label, esc(created), actions)
+        )
+
+    if not batch_rows:
+        batch_rows = '<tr><td colspan="7" style="text-align:center;color:#888">분석 이력이 없습니다</td></tr>'
+
+    usd_to_krw_val = get_setting("usd_to_krw", str(_DEFAULT_USD_TO_KRW))
+
+    page_html = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>상담 품질 분석</title>
+<style>
+ body{font-family:sans-serif;max-width:960px;margin:24px auto;padding:0 16px;background:#f4f6f8}
+ h2{color:#1f3a5f} a{color:#2456a6}
+ table{border-collapse:collapse;width:100%%;margin-top:12px;font-size:14px}
+ th,td{border:1px solid #dde3e9;padding:7px 9px;text-align:left}
+ th{background:#1f3a5f;color:#fff} tr:nth-child(even) td{background:#f7f9fb}
+ .upload-box{background:#fff;border:2px dashed #aab;border-radius:10px;padding:24px;margin:16px 0;text-align:center}
+ .upload-box input[type=file]{margin:8px 0}
+ .btn{background:#1f3a5f;color:#fff;border:none;border-radius:6px;padding:8px 20px;cursor:pointer;font-size:14px}
+ .btn:hover{background:#2a4f7f}
+ .info{color:#666;font-size:13px;margin-top:8px}
+</style></head><body>
+<p><a href="/admin">&larr; 대시보드</a></p>
+<h2>상담 품질 분석</h2>
+<p class="info">상담사 CSV를 업로드하면 챗봇 답변과 비교하여 품질을 분석합니다.</p>
+
+<form action="/admin/qa-analysis/run" method="post" enctype="multipart/form-data" id="qaForm">
+<div class="upload-box">
+  <p><strong>상담 CSV 업로드</strong></p>
+  <input type="file" name="file" accept=".csv" id="csvFile" required>
+  <br>
+  <button type="submit" class="btn" id="submitBtn">분석 시작</button>
+  <p class="info">지원 형식: 카카오 상담톡 CSV, 채널톡 CSV</p>
+  <p class="info" id="costEstimate" style="display:none"></p>
+</div>
+</form>
+
+<h3>이전 분석 결과</h3>
+<table>
+<tr><th>배치 ID</th><th>파일명</th><th>채널</th><th>QA쌍</th><th>상태</th><th>일시</th><th>액션</th></tr>
+%s
+</table>
+
+<script>
+document.getElementById('csvFile').addEventListener('change', function(e) {
+  var file = e.target.files[0];
+  if (!file) return;
+  var reader = new FileReader();
+  reader.onload = function(ev) {
+    var text = ev.target.result;
+    var lineCount = text.split('\\n').filter(function(l){return l.trim().length > 0}).length - 1;
+    var estPairs = Math.max(1, Math.floor(lineCount / 3));
+    var costPerPair = 0.0034;
+    var krw = parseFloat('%s');
+    var totalUsd = (estPairs * costPerPair).toFixed(4);
+    var totalKrw = Math.round(estPairs * costPerPair * krw);
+    var el = document.getElementById('costEstimate');
+    el.textContent = '예상: 약 ' + estPairs + '쌍, 비용 약 \\u20a9' + totalKrw + ' ($' + totalUsd + ')';
+    el.style.display = 'block';
+  };
+  reader.readAsText(file);
+});
+document.getElementById('qaForm').addEventListener('submit', function(e) {
+  var estEl = document.getElementById('costEstimate');
+  if (estEl.style.display !== 'none' && estEl.textContent) {
+    if (!confirm(estEl.textContent + '\\n진행할까요?')) {
+      e.preventDefault();
+      return false;
+    }
+  }
+  document.getElementById('submitBtn').disabled = true;
+  document.getElementById('submitBtn').textContent = '분석 중...';
+});
+</script>
+%s</body></html>""" % (batch_rows, usd_to_krw_val, toast_html())
+    return page_html
+
+
+@app.post("/admin/qa-analysis/run")
+async def admin_qa_analysis_run(file: UploadFile = File(...)):
+    """상담 품질 분석 시작 — 백그라운드 실행 후 즉시 리다이렉트."""
+    import uuid
+
+    _ensure_qa_analysis_tables()
+    content = await file.read()
+    text = content.decode("utf-8-sig")
+    batch_id = uuid.uuid4().hex[:12]
+    filename = file.filename or "unknown.csv"
+
+    # 1. QA 쌍 추출 (동기, 빠름)
+    pairs = parse_counselor_qa(text)
+    if not pairs:
+        con = db()
+        con.execute(
+            "INSERT INTO qa_analysis_batch (batch_id, filename, total_pairs, status) "
+            "VALUES (?,?,0,'error')",
+            (batch_id, filename))
+        con.commit()
+        con.close()
+        return redirect_with_msg("/admin/qa-analysis",
+            "QA 쌍을 추출할 수 없습니다. CSV 형식을 확인하세요.", "error")
+
+    channel = pairs[0]["channel"]
+
+    # 2. 배치 등록 (pairs_json 포함)
+    con = db()
+    con.execute(
+        "INSERT INTO qa_analysis_batch "
+        "(batch_id, filename, channel, total_pairs, status, pairs_json) "
+        "VALUES (?,?,?,?,?,?)",
+        (batch_id, filename, channel, len(pairs), "running",
+         json.dumps(pairs, ensure_ascii=False)))
+    con.commit()
+    con.close()
+
+    # 3. 백그라운드 스레드 시작
+    t = threading.Thread(
+        target=_run_qa_batch,
+        args=(batch_id, pairs),
+        daemon=True
+    )
+    with _QA_LOCK:
+        _QA_ACTIVE_THREADS[batch_id] = t
+    t.start()
+
+    # 4. 즉시 리다이렉트
+    return redirect_with_msg(
+        "/admin/qa-analysis/result/%s" % batch_id,
+        "분석 시작 (%d건). 백그라운드에서 진행됩니다." % len(pairs))
+
+
+@app.post("/admin/qa-analysis/stop/{batch_id}")
+async def admin_qa_analysis_stop(batch_id: str):
+    """진행 중인 QA 분석 중지."""
+    with _QA_LOCK:
+        if batch_id in _QA_ACTIVE_THREADS:
+            _QA_STOP_FLAGS[batch_id] = True
+            return redirect_with_msg(
+                "/admin/qa-analysis/result/%s" % batch_id,
+                "중지 요청을 보냈습니다. 현재 처리 중인 건 완료 후 멈춥니다.")
+    return redirect_with_msg(
+        "/admin/qa-analysis/result/%s" % batch_id,
+        "실행 중인 분석이 없습니다.", "error")
+
+
+@app.post("/admin/qa-analysis/resume/{batch_id}")
+async def admin_qa_analysis_resume(batch_id: str):
+    """중지/오류 배치 이어가기."""
+    _ensure_qa_analysis_tables()
+
+    # 이중 실행 방지
+    with _QA_LOCK:
+        if batch_id in _QA_ACTIVE_THREADS:
+            return redirect_with_msg(
+                "/admin/qa-analysis/result/%s" % batch_id,
+                "이미 실행 중입니다.", "error")
+
+    con = db()
+    batch = con.execute(
+        "SELECT status, pairs_json, processed, total_pairs "
+        "FROM qa_analysis_batch WHERE batch_id=?", (batch_id,)
+    ).fetchone()
+
+    if not batch:
+        con.close()
+        return redirect_with_msg("/admin/qa-analysis",
+            "배치를 찾을 수 없습니다.", "error")
+
+    status, pairs_json, processed, total_pairs = batch
+
+    if status not in ("stopped", "error"):
+        con.close()
+        return redirect_with_msg(
+            "/admin/qa-analysis/result/%s" % batch_id,
+            "이어가기 불가 (상태: %s)" % status, "error")
+
+    if not pairs_json:
+        con.close()
+        return redirect_with_msg(
+            "/admin/qa-analysis/result/%s" % batch_id,
+            "원본 데이터가 없어 이어가기 불가합니다. 오류 건은 개별 재분석으로 처리하세요.", "error")
+
+    pairs = json.loads(pairs_json)
+
+    # 이미 처리된 건수 = qa_analysis 테이블의 해당 batch 행 수
+    already_done = con.execute(
+        "SELECT COUNT(*) FROM qa_analysis WHERE batch_id=?", (batch_id,)
+    ).fetchone()[0]
+
+    # status -> running
+    con.execute(
+        "UPDATE qa_analysis_batch SET status='running' WHERE batch_id=?",
+        (batch_id,))
+    con.commit()
+    con.close()
+
+    remaining = total_pairs - already_done
+    if remaining <= 0:
+        con = db()
+        con.execute(
+            "UPDATE qa_analysis_batch SET status='done' WHERE batch_id=?",
+            (batch_id,))
+        con.commit()
+        con.close()
+        return redirect_with_msg(
+            "/admin/qa-analysis/result/%s" % batch_id,
+            "모든 건이 이미 처리되었습니다.")
+
+    # 백그라운드 스레드 시작
+    t = threading.Thread(
+        target=_run_qa_batch,
+        args=(batch_id, pairs, already_done),
+        daemon=True
+    )
+    with _QA_LOCK:
+        _QA_STOP_FLAGS.pop(batch_id, None)  # 이전 중지 플래그 제거
+        _QA_ACTIVE_THREADS[batch_id] = t
+    t.start()
+
+    return redirect_with_msg(
+        "/admin/qa-analysis/result/%s" % batch_id,
+        "이어가기 시작 (잔여 %d건)" % remaining)
+
+
+@app.get("/admin/qa-analysis/status/{batch_id}")
+async def admin_qa_analysis_status(batch_id: str):
+    """진행 상황 JSON 반환 (JS polling용)."""
+    _ensure_qa_analysis_tables()
+    con = db()
+    batch = con.execute(
+        "SELECT total_pairs, processed, status, stats_json, retry_total, retry_processed "
+        "FROM qa_analysis_batch WHERE batch_id=?", (batch_id,)
+    ).fetchone()
+    con.close()
+
+    if not batch:
+        return {"error": "not_found"}
+
+    total, processed, status, stats_json, retry_total, retry_processed = batch
+
+    # 재분석 진행 중이면 retry 진행 정보 반환 (메모리 우선, DB 폴백)
+    retry_info = _QA_RETRY_PROGRESS.get(batch_id)
+    if status == "running" and (retry_info or (retry_total and retry_total > 0)):
+        r_total = retry_info["total"] if retry_info else (retry_total or 0)
+        r_done = retry_info["done"] if retry_info else (retry_processed or 0)
+        pct = round(r_done / r_total * 100, 1) if r_total else 0
+        return {
+            "batch_id": batch_id,
+            "total": r_total,
+            "processed": r_done,
+            "status": status,
+            "percent": pct,
+            "mode": "retry",
+        }
+
+    pct = round(processed / total * 100, 1) if total else 0
+
+    result = {
+        "batch_id": batch_id,
+        "total": total,
+        "processed": processed,
+        "status": status,
+        "percent": pct,
+    }
+
+    if stats_json and status in ("done", "stopped", "error"):
+        try:
+            result["stats"] = json.loads(stats_json)
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    return result
+
+
+@app.get("/admin/qa-analysis/result/{batch_id}", response_class=HTMLResponse)
+async def admin_qa_analysis_result(batch_id: str, request: Request, filter: str = Query("all")):
+    """상담 품질 분석 결과 조회."""
+    _ensure_qa_analysis_tables()
+    def esc(x):
+        return _html.escape(str(x)) if x else ""
+
+    con = db()
+    batch = con.execute(
+        "SELECT filename, channel, total_pairs, processed, status, stats_json, created_at, "
+        "retry_total, retry_processed "
+        "FROM qa_analysis_batch WHERE batch_id=?", (batch_id,)
+    ).fetchone()
+    if not batch:
+        con.close()
+        return redirect_with_msg("/admin/qa-analysis", "배치를 찾을 수 없습니다.", "error")
+
+    filename, channel, total_pairs, processed_count, status, stats_json, created_at, \
+        db_retry_total, db_retry_processed = batch
+
+    # 필터 적용
+    if filter != "all":
+        rows = con.execute(
+            "SELECT id, customer_name, question, counselor_answer, bot_answer, similarity, "
+            "similarity_reason, search_score, route, cost_usd "
+            "FROM qa_analysis WHERE batch_id=? AND similarity=? ORDER BY id",
+            (batch_id, filter)
+        ).fetchall()
+    else:
+        rows = con.execute(
+            "SELECT id, customer_name, question, counselor_answer, bot_answer, similarity, "
+            "similarity_reason, search_score, route, cost_usd "
+            "FROM qa_analysis WHERE batch_id=? ORDER BY id",
+            (batch_id,)
+        ).fetchall()
+    con.close()
+
+    # 통계
+    if stats_json:
+        try:
+            sj = json.loads(stats_json)
+            same_cnt = sj.get("same", 0)
+            similar_cnt = sj.get("similar", 0)
+            diff_cnt = sj.get("different", 0)
+            err_cnt = sj.get("error", 0)
+            match_rate = sj.get("match_rate", 0)
+            total_cost_usd = sj.get("total_cost_usd", 0)
+        except (json.JSONDecodeError, TypeError):
+            same_cnt = similar_cnt = diff_cnt = err_cnt = 0
+            match_rate = total_cost_usd = 0
+    else:
+        same_cnt = similar_cnt = diff_cnt = err_cnt = 0
+        match_rate = total_cost_usd = 0
+
+    krw_rate = float(get_setting("usd_to_krw", str(_DEFAULT_USD_TO_KRW)))
+    total_cost_krw = round(total_cost_usd * krw_rate)
+    all_count = total_pairs
+
+    # 색상 매핑
+    sim_colors = {"same": "#d4edda", "similar": "#fff3cd", "different": "#f8d7da", "error": "#e2e3e5"}
+    sim_labels = {"same": "같다", "similar": "비슷하다", "different": "다르다", "error": "오류"}
+
+    # 결과 테이블 행 생성
+    result_rows = ""
+    for idx, r in enumerate(rows, 1):
+        qa_id, cname, question, c_answer, b_answer, sim, sim_reason, score, route, cost = r
+        bg = sim_colors.get(sim, "#fff")
+        score_val = score if score is not None else 0.0
+        # 오류 건에만 재분석 버튼 표시
+        if sim == "error":
+            action_cell = (
+                '<form action="/admin/qa-analysis/retry/%s" method="post" style="display:inline">'
+                '<input type="hidden" name="qa_id" value="%d">'
+                '<button type="submit" style="background:#e67e22;color:#fff;border:none;'
+                'border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px">'
+                '재분석</button></form>' % (esc(batch_id), qa_id)
+            )
+        else:
+            action_cell = ""
+        result_rows += (
+            "<tr style='background:%s'>"
+            "<td>%d</td>"
+            "<td>%s</td>"
+            "<td><div class='cell-text'>%s</div></td>"
+            "<td><div class='cell-text'>%s</div></td>"
+            "<td><div class='cell-text'>%s</div></td>"
+            "<td><strong>%s</strong></td>"
+            "<td>%s</td>"
+            "<td>%.2f</td>"
+            "<td>%s</td>"
+            "<td>%s</td>"
+            "</tr>" % (bg, idx, esc(cname), esc(question), esc(c_answer), esc(b_answer),
+                       esc(sim_labels.get(sim, sim)), esc(sim_reason), score_val, esc(route),
+                       action_cell)
+        )
+
+    if not result_rows:
+        result_rows = '<tr><td colspan="10" style="text-align:center;color:#888">결과가 없습니다</td></tr>'
+
+    # 필터 버튼
+    def fbtn(label, val, count):
+        active = "font-weight:bold;background:#1f3a5f;color:#fff" if filter == val else ""
+        return '<a href="/admin/qa-analysis/result/%s?filter=%s" class="fbtn" style="%s">%s (%d)</a>' % (
+            esc(batch_id), val, active, label, count)
+
+    filter_html = (
+        fbtn("전체", "all", all_count) + " " +
+        fbtn("같다", "same", same_cnt) + " " +
+        fbtn("비슷하다", "similar", similar_cnt) + " " +
+        fbtn("다르다", "different", diff_cnt) + " " +
+        fbtn("오류", "error", err_cnt)
+    )
+
+    same_pct = round(same_cnt / all_count * 100, 1) if all_count else 0
+    similar_pct = round(similar_cnt / all_count * 100, 1) if all_count else 0
+    diff_pct = round(diff_cnt / all_count * 100, 1) if all_count else 0
+
+    # 상태별 배너 (진행중 / 중지됨)
+    status_banner = ""
+    if status == "running":
+        retry_info = _QA_RETRY_PROGRESS.get(batch_id)
+        _db_retry = (db_retry_total or 0) > 0
+        if retry_info:
+            _prog_done = retry_info["done"]
+            _prog_total = retry_info["total"]
+            _prog_label = "오류 재분석 중..."
+        elif _db_retry:
+            _prog_done = db_retry_processed or 0
+            _prog_total = db_retry_total
+            _prog_label = "오류 재분석 중..."
+        else:
+            _prog_done = processed_count
+            _prog_total = total_pairs
+            _prog_label = "분석 진행중..."
+        pct = round(_prog_done / _prog_total * 100, 1) if _prog_total else 0
+        status_banner = (
+            '<div id="progressArea" style="margin:16px 0;padding:16px;background:#fff;border-radius:8px;'
+            'box-shadow:0 1px 4px rgba(0,0,0,.08)">'
+            '<div style="display:flex;align-items:center;gap:12px;margin-bottom:8px">'
+            '<strong>%s</strong>'
+            '<span id="progressText">%d / %d</span>'
+            '<form action="/admin/qa-analysis/stop/%s" method="post" style="margin-left:auto">'
+            '<button type="submit" class="btn"'
+            ' style="background:#c0392b;color:#fff;border:none;border-radius:6px;padding:8px 20px;cursor:pointer"'
+            ' onclick="return confirm(\'분석을 중지할까요?\')">'
+            '중지</button></form></div>'
+            '<div style="background:#e0e0e0;border-radius:4px;height:24px;overflow:hidden">'
+            '<div id="progressBar" style="background:#2980b9;height:100%%;width:%.1f%%;'
+            'transition:width 0.5s;border-radius:4px;display:flex;align-items:center;'
+            'justify-content:center;color:#fff;font-size:12px;font-weight:bold">'
+            '%.1f%%</div></div></div>'
+            '<script>'
+            '(function(){'
+            'var pollInterval=setInterval(function(){'
+            'fetch("/admin/qa-analysis/status/%s")'
+            '.then(function(r){return r.json();})'
+            '.then(function(d){'
+            'var pct=d.percent||0;'
+            'document.getElementById("progressText").textContent=d.processed+" / "+d.total;'
+            'var bar=document.getElementById("progressBar");'
+            'bar.style.width=pct+"%%";'
+            'bar.textContent=pct.toFixed(1)+"%%";'
+            'if(d.status!=="running"){'
+            'clearInterval(pollInterval);'
+            'setTimeout(function(){location.reload();},1000);}'
+            '}).catch(function(){});'
+            '},5000);'
+            '})();'
+            '</script>'
+        ) % (_prog_label, _prog_done, _prog_total, esc(batch_id), pct, pct, esc(batch_id))
+    elif status == "stopped":
+        remaining = total_pairs - processed_count
+        status_banner = (
+            '<div style="margin:16px 0;padding:16px;background:#fff3cd;border-radius:8px;'
+            'border:1px solid #ffc107">'
+            '<strong>분석 중지됨</strong> (%d / %d 처리완료)'
+            '<form action="/admin/qa-analysis/resume/%s" method="post" style="display:inline;margin-left:12px">'
+            '<button type="submit" class="btn" style="background:#27ae60;color:#fff;border:none;'
+            'border-radius:6px;padding:8px 20px;cursor:pointer">'
+            '이어가기 (잔여 %d건)</button></form></div>'
+        ) % (processed_count, total_pairs, esc(batch_id), remaining)
+
+    # 오류 전체 재분석 버튼 (err_cnt > 0이고 running 아닐 때만)
+    bulk_retry_html = ""
+    if err_cnt > 0 and status != "running":
+        bulk_retry_html = (
+            '&nbsp;&nbsp;'
+            '<form action="/admin/qa-analysis/retry-errors/%s" method="post" style="display:inline">'
+            '<button type="submit" class="dl-btn" style="background:#e67e22"'
+            ' onclick="return confirm(\'오류 %d건을 재분석할까요?\')">'
+            '오류 전체 재분석 (%d건)</button></form>'
+        ) % (esc(batch_id), err_cnt, err_cnt)
+
+    page_html = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>품질 분석 결과 - %s</title>
+<style>
+ body{font-family:sans-serif;max-width:1200px;margin:24px auto;padding:0 16px;background:#f4f6f8}
+ h2{color:#1f3a5f} a{color:#2456a6}
+ .stats{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}
+ .stat-card{background:#fff;border-radius:8px;padding:14px 18px;box-shadow:0 1px 4px rgba(0,0,0,.08);min-width:120px;text-align:center}
+ .stat-card .n{font-size:24px;font-weight:bold;color:#1f3a5f}
+ .stat-card .l{font-size:12px;color:#666;margin-top:4px}
+ .stat-card.green .n{color:#27ae60} .stat-card.yellow .n{color:#f39c12} .stat-card.red .n{color:#c0392b}
+ table{border-collapse:collapse;width:100%%;margin-top:12px;font-size:13px}
+ th,td{border:1px solid #dde3e9;padding:6px 8px;text-align:left;vertical-align:top}
+ th{background:#1f3a5f;color:#fff;position:sticky;top:0}
+ .cell-text{max-height:120px;overflow-y:auto;white-space:pre-wrap;word-break:break-word}
+ .fbtn{display:inline-block;padding:6px 14px;border-radius:6px;text-decoration:none;margin:2px;
+   background:#e8ecf1;color:#333;font-size:13px}
+ .fbtn:hover{background:#cdd5e0}
+ .dl-btn{background:#27ae60;color:#fff;border:none;border-radius:6px;padding:8px 16px;cursor:pointer;
+   font-size:13px;text-decoration:none;display:inline-block;margin:8px 0}
+ .dl-btn:hover{background:#219a52}
+ .nav{margin:12px 0}
+</style></head><body>
+<div class="nav">
+  <a href="/admin/qa-analysis">&larr; 분석 목록</a> &nbsp;|&nbsp; <a href="/admin">&larr; 대시보드</a>
+</div>
+<h2>품질 분석 결과 &mdash; %s</h2>
+<p style="color:#666;font-size:13px">배치: %s | 채널: %s | %s</p>
+
+%s
+
+<div class="stats">
+  <div class="stat-card"><div class="n">%d</div><div class="l">총 QA쌍</div></div>
+  <div class="stat-card green"><div class="n">%d <small>(%.1f%%)</small></div><div class="l">같다</div></div>
+  <div class="stat-card yellow"><div class="n">%d <small>(%.1f%%)</small></div><div class="l">비슷하다</div></div>
+  <div class="stat-card red"><div class="n">%d <small>(%.1f%%)</small></div><div class="l">다르다</div></div>
+  <div class="stat-card" style="border-left:3px solid #888"><div class="n" style="color:#888">%d</div><div class="l">오류</div></div>
+  <div class="stat-card"><div class="n">%s%%</div><div class="l">일치율</div></div>
+  <div class="stat-card"><div class="n">\u20a9%s <small>($%.4f)</small></div><div class="l">총 비용</div></div>
+</div>
+
+<div>
+  %s
+  &nbsp;&nbsp;
+  <a href="/admin/qa-analysis/result/%s/csv" class="dl-btn">CSV 다운로드</a>
+  %s
+</div>
+
+<table>
+<tr><th>#</th><th>고객명</th><th style="min-width:150px">질문</th><th style="min-width:150px">상담사 답변</th>
+<th style="min-width:150px">챗봇 답변</th><th>유사성</th><th>사유</th><th>RAG점수</th><th>경로</th><th>액션</th></tr>
+%s
+</table>
+
+%s</body></html>""" % (
+        esc(filename), esc(filename), esc(batch_id), esc(channel or '-'), esc(created_at),
+        status_banner,
+        all_count,
+        same_cnt, same_pct,
+        similar_cnt, similar_pct,
+        diff_cnt, diff_pct,
+        err_cnt,
+        match_rate,
+        "{:,}".format(total_cost_krw), total_cost_usd,
+        filter_html,
+        esc(batch_id),
+        bulk_retry_html,
+        result_rows,
+        toast_html()
+    )
+    return page_html
+
+
+@app.get("/admin/qa-analysis/result/{batch_id}/csv")
+async def admin_qa_analysis_csv(batch_id: str):
+    """품질 분석 결과 CSV 다운로드 (BOM + UTF-8)."""
+    _ensure_qa_analysis_tables()
+    con = db()
+    batch = con.execute(
+        "SELECT filename FROM qa_analysis_batch WHERE batch_id=?", (batch_id,)
+    ).fetchone()
+    rows = con.execute(
+        "SELECT customer_name, question, counselor_answer, bot_answer, similarity, "
+        "similarity_reason, search_score, route, cost_usd "
+        "FROM qa_analysis WHERE batch_id=? ORDER BY id",
+        (batch_id,)
+    ).fetchall()
+    con.close()
+
+    if not batch:
+        return redirect_with_msg("/admin/qa-analysis", "배치를 찾을 수 없습니다.", "error")
+
+    output = io.StringIO()
+    # BOM for Excel compatibility
+    output.write("\ufeff")
+    writer = csv.writer(output)
+    writer.writerow(["번호", "고객명", "질문", "상담사답변", "챗봇답변", "유사성", "사유", "RAG점수", "경로", "비용(USD)"])
+    for idx, r in enumerate(rows, 1):
+        cname, question, c_answer, b_answer, sim, reason, score, route, cost = r
+        sim_label = {"same": "같다", "similar": "비슷하다", "different": "다르다", "error": "오류"}.get(sim, sim)
+        score_str = "%.2f" % score if score is not None else ""
+        cost_str = "%.4f" % cost if cost is not None else ""
+        writer.writerow([idx, cname or "", question or "", c_answer or "", b_answer or "",
+                         sim_label, reason or "", score_str, route or "", cost_str])
+
+    csv_content = output.getvalue()
+    dl_filename = "qa_analysis_%s.csv" % batch_id
+    return StreamingResponse(
+        iter([csv_content]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="%s"' % dl_filename}
+    )
+
+
+@app.post("/admin/qa-analysis/delete/{batch_id}")
+async def admin_qa_analysis_delete(batch_id: str):
+    """분석 배치 삭제 (running 중이면 거부)."""
+    _ensure_qa_analysis_tables()
+    con = db()
+    batch = con.execute(
+        "SELECT status FROM qa_analysis_batch WHERE batch_id=?", (batch_id,)
+    ).fetchone()
+    if not batch:
+        con.close()
+        return redirect_with_msg("/admin/qa-analysis", "배치를 찾을 수 없습니다.", "error")
+    if batch[0] == "running":
+        con.close()
+        return redirect_with_msg("/admin/qa-analysis", "실행 중인 분석은 삭제할 수 없습니다.", "error")
+    con.execute("DELETE FROM qa_analysis WHERE batch_id=?", (batch_id,))
+    con.execute("DELETE FROM qa_analysis_batch WHERE batch_id=?", (batch_id,))
+    con.commit()
+    con.close()
+    return redirect_with_msg("/admin/qa-analysis", "분석 결과 삭제 완료")
+
+
+@app.post("/admin/qa-analysis/retry/{batch_id}")
+async def admin_qa_analysis_retry(batch_id: str, qa_id: int = Form(...)):
+    """오류 건 개별 재분석."""
+    from starlette.concurrency import run_in_threadpool
+
+    _ensure_qa_analysis_tables()
+    con = db()
+    row = con.execute(
+        "SELECT question, counselor_answer FROM qa_analysis WHERE id=? AND batch_id=?",
+        (qa_id, batch_id)
+    ).fetchone()
+    con.close()
+
+    if not row:
+        return redirect_with_msg(
+            "/admin/qa-analysis/result/%s" % batch_id,
+            "항목을 찾을 수 없습니다.", "error")
+
+    question, counselor_answer = row
+
+    def do_retry():
+        bot_result = _answer_for_analysis(question)
+        similarity, reason, judge_cost = _judge_similarity(counselor_answer, bot_result["reply"])
+        item_cost = bot_result["cost_usd"] + judge_cost
+
+        con2 = db()
+        con2.execute(
+            "UPDATE qa_analysis SET bot_answer=?, similarity=?, similarity_reason=?, "
+            "search_score=?, route=?, cost_usd=? WHERE id=?",
+            (bot_result["reply"], similarity, reason,
+             bot_result["search_score"], bot_result["route"], item_cost, qa_id))
+        con2.commit()
+
+        # stats_json 재계산
+        stats = {}
+        for r in con2.execute(
+            "SELECT similarity, COUNT(*) FROM qa_analysis WHERE batch_id=? GROUP BY similarity",
+            (batch_id,)
+        ).fetchall():
+            stats[r[0]] = r[1]
+        total = sum(stats.values())
+        match_rate = round(
+            (stats.get("same", 0) + stats.get("similar", 0)) / total * 100, 1
+        ) if total else 0
+        total_cost = con2.execute(
+            "SELECT SUM(cost_usd) FROM qa_analysis WHERE batch_id=?", (batch_id,)
+        ).fetchone()[0] or 0
+        stats_summary = {
+            "same": stats.get("same", 0), "similar": stats.get("similar", 0),
+            "different": stats.get("different", 0), "error": stats.get("error", 0),
+            "total": total, "match_rate": match_rate,
+            "total_cost_usd": round(total_cost, 4),
+        }
+        con2.execute(
+            "UPDATE qa_analysis_batch SET stats_json=? WHERE batch_id=?",
+            (json.dumps(stats_summary, ensure_ascii=False), batch_id))
+        con2.commit()
+        con2.close()
+
+    await run_in_threadpool(do_retry)
+    return redirect_with_msg(
+        "/admin/qa-analysis/result/%s" % batch_id, "재분석 완료")
+
+
+@app.post("/admin/qa-analysis/retry-errors/{batch_id}")
+async def admin_qa_analysis_retry_errors(batch_id: str):
+    """오류 건 전체 백그라운드 재분석."""
+    _ensure_qa_analysis_tables()
+    con = db()
+    error_rows = con.execute(
+        "SELECT id, question, counselor_answer FROM qa_analysis "
+        "WHERE batch_id=? AND similarity='error'", (batch_id,)
+    ).fetchall()
+    con.close()
+
+    if not error_rows:
+        return redirect_with_msg(
+            "/admin/qa-analysis/result/%s" % batch_id,
+            "재분석할 오류 건이 없습니다.")
+
+    # 배치 상태를 running으로 변경 + retry 진행 정보 DB 저장
+    con = db()
+    con.execute(
+        "UPDATE qa_analysis_batch SET status='running', retry_total=?, retry_processed=0 "
+        "WHERE batch_id=?",
+        (len(error_rows), batch_id))
+    con.commit()
+    con.close()
+
+    def retry_errors():
+        MAX_WORKERS = 5
+        processed = 0
+        _QA_RETRY_PROGRESS[batch_id] = {"total": len(error_rows), "done": 0}
+
+        def retry_single(qa_id, question, counselor_answer):
+            bot_result = _answer_for_analysis(question)
+            similarity, reason, judge_cost = _judge_similarity(
+                counselor_answer, bot_result["reply"])
+            return qa_id, bot_result, similarity, reason, judge_cost
+
+        try:
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                futures = {
+                    executor.submit(retry_single, r[0], r[1], r[2]): r[0]
+                    for r in error_rows
+                }
+
+                for future in as_completed(futures):
+                    # 중지 체크
+                    with _QA_LOCK:
+                        if _QA_STOP_FLAGS.get(batch_id, False):
+                            for f in futures:
+                                f.cancel()
+                            break
+
+                    try:
+                        qa_id, bot_result, similarity, reason, judge_cost = future.result()
+                        item_cost = bot_result["cost_usd"] + judge_cost
+
+                        con2 = db()
+                        con2.execute(
+                            "UPDATE qa_analysis SET bot_answer=?, similarity=?, "
+                            "similarity_reason=?, search_score=?, route=?, cost_usd=? "
+                            "WHERE id=?",
+                            (bot_result["reply"], similarity, reason,
+                             bot_result["search_score"], bot_result["route"],
+                             item_cost, qa_id))
+                        processed += 1
+                        _QA_RETRY_PROGRESS[batch_id] = {"total": len(error_rows), "done": processed}
+                        con2.execute(
+                            "UPDATE qa_analysis_batch SET retry_processed=? WHERE batch_id=?",
+                            (processed, batch_id))
+                        con2.commit()
+                        con2.close()
+                    except Exception as e:
+                        print("[QA재분석] 오류: %s" % e)
+                        processed += 1
+                        _QA_RETRY_PROGRESS[batch_id] = {"total": len(error_rows), "done": processed}
+        except Exception as e:
+            print("[QA재분석] 배치 오류: %s" % e)
+
+        # 최종 stats 재계산
+        con2 = db()
+        stats = {}
+        for r in con2.execute(
+            "SELECT similarity, COUNT(*) FROM qa_analysis WHERE batch_id=? GROUP BY similarity",
+            (batch_id,)
+        ).fetchall():
+            stats[r[0]] = r[1]
+        total_all = con2.execute(
+            "SELECT COUNT(*) FROM qa_analysis WHERE batch_id=?", (batch_id,)
+        ).fetchone()[0]
+        match_rate = round(
+            (stats.get("same", 0) + stats.get("similar", 0)) / total_all * 100, 1
+        ) if total_all else 0
+        total_cost = con2.execute(
+            "SELECT SUM(cost_usd) FROM qa_analysis WHERE batch_id=?", (batch_id,)
+        ).fetchone()[0] or 0
+
+        with _QA_LOCK:
+            stopped = _QA_STOP_FLAGS.pop(batch_id, False)
+            _QA_ACTIVE_THREADS.pop(batch_id, None)
+        _QA_RETRY_PROGRESS.pop(batch_id, None)
+
+        final_status = "stopped" if stopped else "done"
+        stats_summary = {
+            "same": stats.get("same", 0), "similar": stats.get("similar", 0),
+            "different": stats.get("different", 0), "error": stats.get("error", 0),
+            "total": total_all, "match_rate": match_rate,
+            "total_cost_usd": round(total_cost, 4),
+        }
+        con2.execute(
+            "UPDATE qa_analysis_batch SET status=?, total_pairs=?, processed=?, stats_json=?, "
+            "retry_total=0, retry_processed=0 "
+            "WHERE batch_id=?",
+            (final_status, total_all, total_all,
+             json.dumps(stats_summary, ensure_ascii=False), batch_id))
+        con2.commit()
+        con2.close()
+        print("[QA재분석] batch=%s %s: %s" % (batch_id, final_status, stats_summary))
+
+    t = threading.Thread(target=retry_errors, daemon=True)
+    with _QA_LOCK:
+        _QA_ACTIVE_THREADS[batch_id] = t
+    t.start()
+
+    return redirect_with_msg(
+        "/admin/qa-analysis/result/%s" % batch_id,
+        "오류 %d건 재분석 시작 (백그라운드)" % len(error_rows))

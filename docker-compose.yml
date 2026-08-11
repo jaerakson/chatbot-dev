@@ -12,6 +12,12 @@ services:
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY}
       - DB_PATH=/app/data/chatbot.db
       - ALERT_WEBHOOK_URL=${ALERT_WEBHOOK_URL:-}  # 선택: 잔디/슬랙 웹훅 URL
+      - CT_ACCESS_KEY=${CT_ACCESS_KEY:-}
+      - CT_ACCESS_SECRET=${CT_ACCESS_SECRET:-}
+      - CT_WEBHOOK_TOKEN=${CT_WEBHOOK_TOKEN:-}
+      - CT_BOT_NAME=${CT_BOT_NAME:-로마드 야간봇}
+      - CT_NIGHT_START=${CT_NIGHT_START:-18}
+      - CT_NIGHT_END=${CT_NIGHT_END:-9}
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/', timeout=5)"]
       interval: 30s

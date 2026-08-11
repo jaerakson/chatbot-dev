@@ -68,6 +68,36 @@
 ### settings (key-value)
 주요 키: `system_prompt`, `rag_prompt`, `active_model`, `retrieval_mode`, `instant_cache_enabled`, `history_turns` (대화 기억 턴 수, 기본 10, 범위 2~30), `daily_cost_limit_krw` (일일 비용 한도, 원화, 0=무제한), `cost_limit_cooldown_hours` (쿨다운 시간, 1~24, 기본 1), `instant_threshold` (즉답 캐시, 기본 0.92), `rag_threshold` (지식 주입, 기본 0.55), `rag_top_k` (검색 최대 건수, 기본 5), `cost_limit_threshold` (비용 한도 즉답, 기본 0.55), `crawl_faq_enabled`, `model_prices` (JSON), `usd_to_krw`, `last_crawl_time`, `last_crawl_stats`, `chat_name:<user_id>` (채팅방 이름)
 
+### qa_analysis
+| 컬럼 | 타입 | 설명 |
+|------|------|------|
+| id | INTEGER PK | |
+| batch_id | TEXT | 배치 ID (qa_analysis_batch 참조) |
+| channel | TEXT | kakao / channeltalk |
+| customer_name | TEXT | 고객명 (마스킹) |
+| question | TEXT | 고객 질문 |
+| counselor_answer | TEXT | 상담사 답변 |
+| bot_answer | TEXT | 챗봇 답변 |
+| similarity | TEXT | same / similar / different / error |
+| similarity_reason | TEXT | LLM 판단 근거 |
+| search_score | REAL | RAG 검색 유사도 |
+| route | TEXT | rag / instant / fallback / error |
+| cost_usd | REAL | 건당 비용 |
+
+### qa_analysis_batch
+| 컬럼 | 타입 | 설명 |
+|------|------|------|
+| batch_id | TEXT PK | UUID 12자리 |
+| filename | TEXT | 업로드 CSV 파일명 |
+| channel | TEXT | 자동 감지된 채널 |
+| total_pairs | INTEGER | 추출된 QA 쌍 수 |
+| processed | INTEGER | 처리 완료 건수 |
+| status | TEXT | pending / running / done / stopped / error |
+| stats_json | TEXT | 완료 통계 JSON |
+| pairs_json | TEXT | 원본 QA 쌍 (이어가기용) |
+| retry_total | INTEGER | 재분석 대상 건수 |
+| retry_processed | INTEGER | 재분석 완료 건수 |
+
 ### leads, raw_messages
 리드(전화번호 수집), 카톡 원문 저장.
 
@@ -78,7 +108,7 @@
 ### 대시보드 (`/admin`)
 - 요약 카드: 질문 수, 고객 수, 리드 수, 중요 표시, LLM 호출, 토큰, 비용 (모두 클릭 → 상세)
 - 리드 테이블 + 상담 목록 (고객별 비용 포함, 페이징, 방 이름 표시 + 편집)
-- 링크: FAQ 관리 / 프롬프트 / 가격 동기화 / RAG 설정 / Q&A 추출
+- 링크: FAQ 관리 / 프롬프트 / 가격 동기화 / RAG 설정 / Q&A 추출 / 품질 분석
 
 ### FAQ 관리 (`/admin/faq`) — 3탭 구조
 - **RAG 인덱스 탭**: 임베딩 완료되어 검색에 사용되는 FAQ 목록 (source 무관)
@@ -121,10 +151,22 @@
 
 ### Q&A 추출 (`/admin/batch-extract`)
 - 상담 원본 CSV 업로드 (카카오/채널톡 자동 감지)
-- AI Q&A 추출 → 중복 필터(≥0.9) → pending 등록
+- AI Q&A 추출 → 3중 중복 필터(≥0.9: approved INDEX + pending FAQ + 배치 내) → pending 등록
 - pending 검토: 개별 승인/수정후승인/삭제 + 선택 승인/삭제 + 일괄 승인/삭제
 - 승인 시 extracted→manual 자동 변환 (개별/선택/일괄 모두 통일)
 - 추출 메인 페이지에서 바로 "전체 FAQ 등록" / "전체 삭제" 가능
+
+### 품질 분석 (`/admin/qa-analysis`)
+- 상담사 답변 vs 챗봇 답변 비교 분석
+- CSV 업로드 (채널톡/카카오 자동 감지) → QA 쌍 추출 → 챗봇 답변 생성 → LLM 유사성 판단
+- 유사성 3단계: 같다(same) / 비슷하다(similar) / 다르다(different) + 오류(error)
+- **백그라운드 병렬 처리**: ThreadPoolExecutor(5) — 1000건 기준 ~7분 (기존 ~50분)
+- **진행률 바**: JS polling (5초 간격), 실시간 건수/퍼센트 업데이트
+- **중지/이어가기**: pairs_json 원본 보존 → 미처리 건부터 재개
+- **오류 재분석**: 개별 1건 재분석 + 오류 전체 일괄 재분석 (백그라운드 + 진행바)
+- **결과 조회**: 필터(전체/같다/비슷하다/다르다/오류), 통계 카드, 색상 코딩, CSV 다운로드
+- **배치 삭제**: running 상태 제외, confirm 포함
+- 비용: 건당 ~$0.0034 (Haiku 4.5), 예상 비용 JS 사전 표시
 
 ### 히스토리 상세 (`/admin/history/*`)
 - 전체 메시지, 상담 고객, 리드, 중요 표시, LLM 사용량 — 각각 상세 + 삭제 + 페이징 + CSV

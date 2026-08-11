@@ -1,5 +1,53 @@
 # PROGRESS.md
 
+## 2026-08-11 (작업 PC: 집)
+
+### 채널톡 봇 응답 개선: prefix 롤백 + extra_system 인프라 추가
+
+- 브랜치: main
+- 완료:
+  - **야간봇 prefix 롤백**: 이전 세션에서 `_ct_handle()`에 추가한 🌙 첫 메시지 안내 prefix 제거
+  - **`extra_system` 인프라 추가**: `_call_llm(extra_system=None)` + `answer(extra_system=None)` 파라미터 확장
+    - `extra_system`이 있으면 `system_blocks + [텍스트블록]` (원본 리스트 변경 없이 새 리스트)
+    - 캐시 미적용 블록으로 추가 (비용 최소화)
+  - **연락처 CTA 억제 시도 → 최종 롤백**:
+    - 채널톡 UI에서 고객 연락처를 수집하지만, **웹훅 메시지에는 연락처 데이터가 포함되지 않음**
+    - 따라서 봇이 연락처를 요청하는 기존 프롬프트 동작이 채널톡에서도 적절함
+    - `_ct_handle()`은 단순히 `answer()` 호출 후 `ct_send()` — 기존 동작 유지
+- 현재 상태: 구현 완료, 미커밋
+- 다음 할 일: 커밋 + 푸시
+- 막힌 점/주의:
+  - 채널톡 이중 메시지 문제(채널톡 워크플로우 봇 + 우리 봇 동시 응답)는 채널톡 설정(수동)으로 해소 필요 — 코드 레벨 해결 불가
+  - `extra_system` 인프라는 남겨둠 — 향후 채널별 시스템 프롬프트 커스터마이징 시 재활용 가능
+- 관련 파일: app.py (L703, L736, L1013)
+- 푸시 여부: 미푸시
+
+---
+
+## 2026-08-10 20:00 (작업 PC: 집)
+
+### 상담 품질 분석 페이지 + CSV 버그 수정 + batch 중복 강화 + archived 제외
+- 브랜치: main
+- 완료:
+  - **상담 품질 분석 (`/admin/qa-analysis`)**: 상담사 답변 vs 챗봇 답변 비교 분석 페이지 신규 구현
+    - CSV 업로드 → QA 쌍 추출 → 챗봇 답변 생성 → LLM 유사성 판단 (같다/비슷하다/다르다/오류)
+    - 백그라운드 병렬 처리 (ThreadPoolExecutor 5), 진행바 (JS polling 5초)
+    - 중지/이어가기 (pairs_json 원본 보존)
+    - 오류 건 개별/일괄 재분석 (백그라운드 + 진행바)
+    - 결과 조회: 필터 5종, 통계 카드, 색상 코딩, CSV 다운로드, 배치 삭제
+  - **FAQ CSV 업로드 500 에러 수정**: 3개 핸들러(upload/upload-append/rag-upload)에 인코딩 폴백(utf-8-sig→cp949), KeyError 방지(row.get), 전체 try/except 래핑, status 마이그레이션 추가
+  - **batch-extract 3중 중복 체크**: approved INDEX + pending FAQ + 배치 내 중복 (유사도 ≥ 0.9), 경로별 중복 건수 표시
+  - **archived FAQ RAG 제외**: `reload_index()` + rag_rows + 동기화 검증 + CSV 내보내기 + 인덱스 초기화 — 6곳에 `source NOT LIKE '_archived_%'` 조건 추가
+  - **중복 FAQ 4건 삭제**: DB에서 중복 질문 정리
+  - **임베딩 모델 thread-safety**: `_EMBED_LOCK`으로 `model.encode()` 직렬화
+  - **임베딩 모델 startup 로드**: `get_embed_model()` startup 시 미리 호출 (첫 요청 10초 지연 제거)
+- 현재 상태: 구현 + QA 완료, 미커밋
+- 다음 할 일: 커밋 + 실서비스 테스트
+- 관련 파일: app.py (+1472줄), CLAUDE.md, docs/project-reference.md
+- 푸시 여부: 미푸시
+
+---
+
 ## 2026-08-07 17:30 (작업 PC: 집)
 
 ### 쿼리 확장(방식 B) 구현 + 이력 필터링

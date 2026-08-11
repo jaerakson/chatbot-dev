@@ -15,7 +15,7 @@
 
 ```
 chatbot-dev/
-  app.py              # FastAPI 메인 서버 (~3000줄, 챗봇+관리자+RAG 엔진)
+  app.py              # FastAPI 메인 서버 (~6600줄, 챗봇+관리자+RAG 엔진+QA 분석)
   prompt.txt           # Full 모드용 시스템 프롬프트 ({FAQ} 플레이스홀더 포함)
   prompt_rag.txt       # RAG 모드용 정적 시스템 프롬프트 (역할·정책만, {FAQ} 없음)
   build_index.py       # FAQ 임베딩 인덱스 빌더 (CLI)
@@ -50,6 +50,10 @@ python3 build_index.py --show                 # 임베딩 상태 확인
 - **대화 기억 턴 수**: settings `history_turns` (기본 10, 범위 2~30). 채팅 메타 라인에 "기억 N턴" 표시
 - **일일 비용 한도**: settings `daily_cost_limit_krw` (0=무제한) + `cost_limit_cooldown_hours` (쿨다운). 초과 시 LLM 미호출, FAQ 즉답 또는 안내 메시지. 메타에 누적 비용 + 해제 시간 표시
 - **검색 임계값**: settings `instant_threshold`(0.92), `rag_threshold`(0.55), `rag_top_k`(5), `cost_limit_threshold`(0.55). 관리자 설정에서 조절 가능
+- **archived FAQ**: `source='_archived_manual'`/`_archived_crawl'`은 RAG 인덱스에서 제외 (`reload_index` 쿼리에 `source NOT LIKE '_archived_%'` 조건)
+- **임베딩 모델 thread-safety**: `_EMBED_LOCK`으로 `model.encode()` 직렬화. 병렬 호출 시 meta tensor 에러 방지
+- **QA 분석 병렬 처리**: `ThreadPoolExecutor(max_workers=5)` + 백그라운드 스레드. 중지/이어가기 지원. `_QA_STOP_FLAGS`, `_QA_ACTIVE_THREADS`, `_QA_RETRY_PROGRESS` 글로벌 상태 관리
+- **batch-extract 3중 중복 체크**: approved INDEX + pending FAQ + 배치 내 중복 (유사도 ≥ 0.9)
 
 ## 하네스: 로마드 챗봇
 
@@ -62,3 +66,4 @@ python3 build_index.py --show                 # 임베딩 상태 확인
 | 2026-08-04 | multi-agent-starter 잔여물 제거 | CLAUDE.md, _shared/, _templates/ | 미사용 파일 기반 오케스트레이션 정리 |
 | 2026-08-05 | 대화 기억 턴 수, 비용 한도, 토스트 UX, 임계값 설정 | app.py, 문서 | 관리자 설정 확장 |
 | 2026-08-06 | 하네스 재구성: claude-main 삭제, implementer 추가 | agents/, orchestrator | 실제 사용 패턴 반영 (architect→implementer→qa 파이프라인) |
+| 2026-08-10 | QA 분석 페이지 + CSV 버그 수정 + batch 중복 강화 | app.py | 상담 품질 분석, FAQ CSV 인코딩/에러 처리, 3중 중복 체크 |
