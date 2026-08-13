@@ -119,7 +119,7 @@ import secrets as _secrets
 WEB_PASSWORD    = os.environ.get("WEB_PASSWORD", "")
 _SESSION_TOKEN  = _secrets.token_hex(32)   # 서버 재시작 시 갱신
 _SESSION_COOKIE = "lomad_auth"
-_AUTH_SKIP      = {"/login", "/channeltalk", "/skill"}
+_AUTH_SKIP      = {"/login", "/logout", "/channeltalk", "/skill"}
 
 class _AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
@@ -202,6 +202,13 @@ async def login_submit(request: Request):
  </form>
 </div>
 </body></html>""", status_code=401)
+
+
+@app.get("/logout")
+async def logout():
+    resp = RedirectResponse("/login", status_code=303)
+    resp.delete_cookie(_SESSION_COOKIE)
+    return resp
 
 
 @app.on_event("startup")
@@ -580,15 +587,27 @@ def paginate(items, page, per_page=PER_PAGE, base_url="", param_name="page", url
 def _admin_nav(active: str = "") -> str:
     """모든 admin 페이지 상단 공통 네비게이션 HTML."""
     items = [
-        ("faq",      "/admin/faq",        "FAQ 관리"),
-        ("settings", "/admin/settings",   "챗봇 설정"),
-        ("analysis", "/admin/qa-analysis","품질 분석"),
+        ("dashboard", "/admin",            "대시보드"),
+        ("faq",       "/admin/faq",        "FAQ 관리"),
+        ("settings",  "/admin/settings",   "챗봇 설정"),
+        ("analysis",  "/admin/qa-analysis","품질 분석"),
+        ("chat",      "/admin/chat-test",  "채팅 테스트"),
     ]
     links = ""
     for key, url, label in items:
-        style = "font-weight:bold;color:#1f3a5f" if active == key else "color:#2456a6"
-        links += f'<a href="{url}" style="{style};text-decoration:none;margin-right:16px">{label}</a>'
-    return f'<div style="border-bottom:2px solid #dde3e9;padding:10px 0;margin-bottom:20px">{links}</div>'
+        if active == key:
+            style = "font-weight:bold;color:#1f3a5f;text-decoration:none;margin-right:16px"
+        elif key == "chat":
+            style = "color:#2456a6;text-decoration:none;margin-right:16px;opacity:0.7"
+        else:
+            style = "color:#2456a6;text-decoration:none;margin-right:16px"
+        links += f'<a href="{url}" style="{style}">{label}</a>'
+    logout_link = '<a href="/logout" style="color:#c0392b;text-decoration:none;font-size:12px">로그아웃</a>'
+    return (
+        f'<div style="border-bottom:2px solid #dde3e9;padding:10px 0;margin-bottom:20px;'
+        f'display:flex;justify-content:space-between;align-items:center">'
+        f'<div>{links}</div><div>{logout_link}</div></div>'
+    )
 
 def _search_form(action_url: str, q: str, placeholder: str = "검색어 입력") -> str:
     esc_q = _html.escape(q)
@@ -1261,9 +1280,15 @@ def get_chat_name(user_id: str) -> str:
     return get_setting(f"chat_name:{user_id}", "")
 
 
-# ── 브라우저 테스트용 미니 채팅 화면 ─────────────────────────────
-@app.get("/", response_class=HTMLResponse)
+# ── 루트: 관리자 페이지로 리다이렉트 ──────────────────────────────
+@app.get("/")
 async def home():
+    return RedirectResponse(url="/admin", status_code=302)
+
+
+# ── 브라우저 테스트용 미니 채팅 화면 (레거시, /admin/chat-test 사용 권장) ──
+@app.get("/chat", response_class=HTMLResponse)
+async def home_chat():
     current_mode = get_setting("retrieval_mode", "rag")
     rag_sel = "selected" if current_mode == "rag" else ""
     full_sel = "selected" if current_mode == "full" else ""
@@ -1411,7 +1436,7 @@ async def public_faq():
 <div id="faqList">
 {faq_items}
 </div>
-<a class="chat-link" href="/">찾는 내용이 없으신가요? 채팅 상담하기</a>
+<a class="chat-link" href="/chat">찾는 내용이 없으신가요? 채팅 상담하기</a>
 <div class="footer">로마드(LOMAD) 고객센터 02-523-0615 | 평일 10:00~18:00</div>
 <script>
 function filterFaq(){{
@@ -2145,8 +2170,6 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
  <button type="button" onclick="closeRagEdit()" style="margin-left:8px;padding:10px 18px;border:1px solid #bbb;border-radius:6px;background:#fff;cursor:pointer">취소</button>
 </form>
 </div></div>
-
-<p style="margin-top:24px"><a href="/admin">&larr; 상담 대시보드</a> &nbsp;·&nbsp; <a href="/">채팅 테스트</a></p>
 
 <script>
 function switchTab(tab){{
@@ -5193,6 +5216,131 @@ async def admin_crawl_logs(page: int = Query(1), status_filter: str = Query(""),
 {toast_html()}</body></html>"""
 
 
+# ── 관리자 채팅 테스트 페이지 ──────────────────────────────────────
+@app.get("/admin/chat-test", response_class=HTMLResponse)
+async def admin_chat_test():
+    current_mode = get_setting("retrieval_mode", "rag")
+    rag_sel = "selected" if current_mode == "rag" else ""
+    full_sel = "selected" if current_mode == "full" else ""
+    return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>채팅 테스트 — 로마드(LOMAD)</title>
+<style>
+ body{{font-family:sans-serif;max-width:800px;margin:24px auto;padding:0 16px;color:#222}}
+ h2,h3{{color:#1f3a5f}} a{{color:#2456a6;text-decoration:none}}
+ .chat-wrap{{background:#b2c7da;border-radius:12px;padding:16px;max-width:520px;margin:0 auto}}
+ #log{{background:#b2c7da;padding:4px;min-height:420px;max-height:560px;overflow-y:auto}}
+ .u,.b{{max-width:75%;padding:10px 14px;border-radius:14px;margin:6px 0;white-space:pre-wrap;line-height:1.6;word-break:break-word}}
+ .u{{background:#fee500;margin-left:auto;width:fit-content}}
+ .b{{background:#fff;width:fit-content;box-shadow:0 1px 2px rgba(0,0,0,0.08)}}
+ .typing{{background:#fff;width:fit-content;padding:12px 18px;border-radius:14px;box-shadow:0 1px 2px rgba(0,0,0,0.08)}}
+ .typing span{{display:inline-block;width:8px;height:8px;background:#999;border-radius:50%;
+   animation:bounce .6s infinite alternate;margin:0 2px}}
+ .typing span:nth-child(2){{animation-delay:.2s}}
+ .typing span:nth-child(3){{animation-delay:.4s}}
+ @keyframes bounce{{0%{{opacity:.3;transform:translateY(0)}}100%{{opacity:1;transform:translateY(-5px)}}}}
+ .chat-input-row{{display:flex;gap:6px;margin-top:10px}}
+ .chat-input-row input{{flex:1;padding:10px;border-radius:8px;border:1px solid #999;font-size:14px}}
+ .chat-input-row button{{padding:10px 16px;border:none;border-radius:8px;background:#391b1b;color:#fff;cursor:pointer}}
+ .chat-toolbar{{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}}
+ .chat-toolbar select{{padding:5px 8px;border-radius:6px;border:1px solid #999;font-size:12px;background:#fff}}
+ .newbtn{{background:#1f3a5f;color:#fff;border:none;border-radius:6px;font-size:12px;padding:6px 12px;cursor:pointer}}
+ .meta{{font-size:10px;color:#999;margin:-4px 0 6px 0}}
+</style></head><body>
+<h2>채팅 테스트</h2>
+{_admin_nav('chat')}
+<div class="chat-wrap">
+ <div class="chat-toolbar">
+  <span id="chatNameLabel" style="font-size:13px;color:#444">로마드 야간 상담 시뮬레이션</span>
+  <div style="display:flex;gap:6px;align-items:center">
+   <select id="modeSelect">
+    <option value="rag" {rag_sel}>RAG</option>
+    <option value="full" {full_sel}>FULL</option>
+   </select>
+   <button class="newbtn" onclick="newChat()">+ 새 상담</button>
+  </div>
+ </div>
+ <div id="log"></div>
+ <form class="chat-input-row" onsubmit="send(event)">
+  <input id="msg" placeholder="질문을 입력하세요" autofocus>
+  <button type="submit">전송</button>
+ </form>
+</div>
+<p style="font-size:12px;color:#888;text-align:center;margin-top:10px">이 탭에서는 대화가 유지됩니다. 다른 고객으로 테스트하려면 "새 상담"을 누르세요.</p>
+<script>
+const log=document.getElementById('log');
+const urlId=new URLSearchParams(location.search).get('id');
+let userId=urlId||sessionStorage.getItem('chatUserId');
+if(!userId){{userId='admin-'+Date.now()+'-'+Math.random().toString(36).slice(2,7);}}
+sessionStorage.setItem('chatUserId',userId);
+function linkify(text){{
+ var escaped=text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+ return escaped.replace(/(https?:\/\/[^\s<\)\]]+)/g,'<a href="$1" target="_blank" style="color:#2456a6">$1</a>');}}
+function bubble(cls,text){{log.insertAdjacentHTML('beforeend','<div class="'+cls+'"></div>');
+ if(cls==='b'){{log.lastChild.innerHTML=linkify(text);}}
+ else{{log.lastChild.textContent=text;}}
+ log.lastChild.scrollIntoView();}}
+function updateNameLabel(name){{
+ var el=document.getElementById('chatNameLabel');
+ if(!el)return;
+ el.textContent=name?'상담: '+name:'로마드 야간 상담 시뮬레이션';
+ el.style.color=name?'#1f3a5f':'#444';
+ el.style.fontWeight=name?'bold':'normal';}}
+async function loadHistory(){{
+ try{{
+  const r=await fetch('/history?id='+encodeURIComponent(userId));
+  const rows=await r.json();
+  log.innerHTML='';
+  rows.forEach(m=>bubble(m.role==='user'?'u':'b',m.content));
+ }}catch(e){{log.innerHTML='';}}
+ var cachedName=sessionStorage.getItem('chatName:'+userId)||'';
+ updateNameLabel(cachedName);
+ try{{
+  const nr=await fetch('/api/chat-name?id='+encodeURIComponent(userId));
+  const nd=await nr.json();
+  if(nd.name){{sessionStorage.setItem('chatName:'+userId,nd.name);}}
+  updateNameLabel(nd.name||cachedName);
+ }}catch(e){{}}}}
+function newChat(){{
+ var name=prompt('상담방 이름을 입력하세요 (빈칸이면 자동 생성)');
+ if(name===null)return;
+ userId='admin-'+Date.now()+'-'+Math.random().toString(36).slice(2,7);
+ sessionStorage.setItem('chatUserId',userId);log.innerHTML='';
+ if(name.trim()){{sessionStorage.setItem('chatName:'+userId,name.trim());}}
+ updateNameLabel(name.trim());
+ if(name.trim()){{fetch('/api/chat-name',{{method:'POST',headers:{{'Content-Type':'application/json'}},
+  body:JSON.stringify({{user_id:userId,name:name.trim()}})}});}}}}
+function showTyping(){{
+ log.insertAdjacentHTML('beforeend','<div class="typing" id="typingDots"><span></span><span></span><span></span></div>');
+ document.getElementById('typingDots').scrollIntoView();}}
+function hideTyping(){{var el=document.getElementById('typingDots');if(el)el.remove();}}
+async function send(e){{e.preventDefault();
+ const t=document.getElementById('msg').value.trim();if(!t)return;
+ document.getElementById('msg').value='';
+ document.getElementById('msg').disabled=true;
+ bubble('u',t);showTyping();
+ try{{
+  const r=await fetch('/skill',{{method:'POST',headers:{{'Content-Type':'application/json'}},
+    body:JSON.stringify({{userRequest:{{utterance:t,user:{{id:userId}}}},_extra:{{retrieval_mode:document.getElementById('modeSelect').value}}}})}});
+  const d=await r.json();
+  hideTyping();
+  bubble('b',d.template.outputs[0].simpleText.text);
+  if(d._meta){{var m=d._meta;var info='route='+m.route;if(m.retrieval_mode)info+=' · mode='+m.retrieval_mode;
+   if(m.history_turns){{var ht='기억 '+m.history_turns+'턴';if(m.history_preview)ht+=' "'+m.history_preview+'"';info+=' · '+ht;}}
+   if(m.search_ms)info+=' · 검색 '+m.search_ms+'ms';
+   if(m.search_score)info+=' · score='+m.search_score.toFixed(2);
+   if(m.llm_ms)info+=' · LLM '+m.llm_ms+'ms';
+   info+=' · 총 '+m.total_ms+'ms';
+   if(m.cost_usd!==undefined){{var rate=m.usd_to_krw||1430;var krw=Math.round(m.cost_usd*rate);info+=' · ₩'+krw+' ($'+m.cost_usd.toFixed(4)+')';}}
+   if(m.cost_daily_krw!==undefined){{var dkrw=Math.round(m.cost_daily_krw);if(m.cost_limit_krw&&m.cost_limit_krw>0){{var lkrw=m.cost_limit_krw;var pct=Math.round(dkrw/lkrw*100);var color=pct>=100?'#e74c3c':pct>=80?'#e67e22':'#27ae60';var label=pct>=100?'한도초과 ':'';var remain='';if(pct>=100&&m.cost_remaining_min){{var rm=m.cost_remaining_min;remain=rm>=60?' 해제 '+(rm/60|0)+'시간'+(rm%60?rm%60+'분':'')+'후':' 해제 '+rm+'분후';}}info+=' · <span style="color:'+color+'">'+label+'누적 ₩'+dkrw.toLocaleString()+'/₩'+lkrw.toLocaleString()+' ('+pct+'%)'+remain+'</span>';}}else{{info+=' · 누적 ₩'+dkrw.toLocaleString();}}}}
+   log.insertAdjacentHTML('beforeend','<div class="meta">'+info+'</div>');}}
+ }}catch(err){{hideTyping();bubble('b','응답을 받지 못했습니다. 잠시 후 다시 시도해 주세요.');}}
+ document.getElementById('msg').disabled=false;
+ document.getElementById('msg').focus();}}
+loadHistory();
+</script>
+{toast_html()}</body></html>"""
+
+
 @app.get("/admin/batch-extract", response_class=HTMLResponse)
 async def admin_batch_extract():
     con = db()
@@ -6024,7 +6172,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1), csearch: str = Que
     paged_leads, lead_nav = paginate(leads, lpage, base_url=f"/admin?cpage={cpage}&csearch={quote_plus(csearch)}", param_name="lpage")
     lead_rows = "".join(
         f"<tr><td>{esc(c)}</td><td><b>{esc(p)}</b></td><td>{esc(u)}</td><td>{esc(ctx)}</td>"
-        f"<td style='white-space:nowrap'><a href='/?id={esc(u)}' class='viewbtn'>채팅하기</a> "
+        f"<td style='white-space:nowrap'><a href='/admin/chat-test?id={esc(u)}' class='viewbtn'>채팅하기</a> "
         f"<form method='post' action='/admin/lead/delete' style='margin:0;display:inline'"
         f" onsubmit=\"return confirm('이 리드를 삭제할까요?')\">"
         f"<input type='hidden' name='user_id' value='{esc(u)}'><input type='hidden' name='phone' value='{esc(p)}'>"
@@ -6047,7 +6195,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1), csearch: str = Que
             f"<td>{'🔴 중요' if hh else ''}</td>"
             f"<td>{cost_str}</td>"
             f"<td style='white-space:nowrap'>"
-            f"<a href='/?id={esc_u}' class='viewbtn'>채팅하기</a> "
+            f"<a href='/admin/chat-test?id={esc_u}' class='viewbtn'>채팅하기</a> "
             f"<a href='/admin/history/usage/user?id={esc_u}' class='viewbtn' style='background:#27ae60'>비용보기</a> "
             f"<form method='post' action='/admin/convo/delete' style='margin:0;display:inline'"
             " onsubmit=\"return confirm('이 고객의 상담 내역을 모두 삭제할까요?')\">"
@@ -6144,7 +6292,7 @@ function renameChat(uid,btn){{
   body:JSON.stringify({{user_id:uid,name:name.trim()}})}}).then(function(){{location.reload();}});
 }}
 </script>
-<p><a href="/">&larr; 채팅 테스트로</a> &nbsp;·&nbsp; <a href="/admin/history/messages/csv">채팅 내역 CSV 내려받기</a></p>
+<p><a href="/admin/history/messages/csv">채팅 내역 CSV 내려받기</a></p>
 {toast_html()}</body></html>"""
 
 # ── 히스토리 상세 페이지들 ────────────────────────────────────────
@@ -6183,7 +6331,7 @@ async def hist_messages(page: int = Query(1), search: str = Query("")):
 
     trs = "".join(
         f"<tr><td><input type='checkbox' name='msg_ids' value='{mid}' class='sel-chk' form='selDelForm'></td>"
-        f"<td>{mid}</td><td>{esc(ts)}</td><td><a href='/?id={esc(uid)}'>{esc(uid)}</a></td>"
+        f"<td>{mid}</td><td>{esc(ts)}</td><td><a href='/admin/user?id={esc(uid)}'>{esc(uid)}</a></td>"
         f"<td>{esc(role)}</td><td>{esc(content[:100])}</td><td>{esc(pri)}</td>"
         f"<td><form method='post' action='/admin/history/messages/delete' style='margin:0'"
         f" onsubmit=\"return confirm('삭제할까요?')\">"
@@ -6313,10 +6461,10 @@ async def hist_users(page: int = Query(1), search: str = Query("")):
         ucost = ucost_map.get(uid, 0)
         cost_str = f"${ucost:.4f} (₩{ucost * get_usd_to_krw():,.0f})" if ucost > 0 else "-"
         return (
-            f"<tr><td><a href='/?id={esc_uid}'>{display}</a></td>"
+            f"<tr><td><a href='/admin/user?id={esc_uid}'>{display}</a></td>"
             f"<td>{esc(first)}</td><td>{esc(last)}</td><td>{qcnt}</td><td>{cnt}</td>"
             f"<td>{'🔴' if hh else ''}</td><td>{cost_str}</td>"
-            f"<td style='white-space:nowrap'><a href='/?id={esc_uid}' class='viewbtn'>채팅하기</a>"
+            f"<td style='white-space:nowrap'><a href='/admin/chat-test?id={esc_uid}' class='viewbtn'>채팅하기</a>"
             f"<a href='/admin/history/usage/user?id={esc_uid}' class='viewbtn' style='background:#27ae60'>비용보기</a>"
             f"<form method='post' action='/admin/convo/delete' style='margin:0;display:inline'"
             " onsubmit=\"return confirm('이 고객의 상담 내역을 모두 삭제할까요?')\">"
@@ -6352,9 +6500,9 @@ async def hist_leads(page: int = Query(1), search: str = Query("")):
         return _html.escape(str(x if x is not None else ""))
 
     trs = "".join(
-        f"<tr><td>{lid}</td><td>{esc(ts)}</td><td><a href='/?id={esc(uid)}'>{esc(uid)}</a></td>"
+        f"<tr><td>{lid}</td><td>{esc(ts)}</td><td><a href='/admin/user?id={esc(uid)}'>{esc(uid)}</a></td>"
         f"<td><b>{esc(phone)}</b></td><td>{esc(ctx)}</td>"
-        f"<td style='white-space:nowrap'><a href='/?id={esc(uid)}' class='viewbtn'>채팅하기</a>"
+        f"<td style='white-space:nowrap'><a href='/admin/chat-test?id={esc(uid)}' class='viewbtn'>채팅하기</a>"
         f"<form method='post' action='/admin/history/leads/delete' style='margin:0;display:inline'"
         f" onsubmit=\"return confirm('이 리드를 삭제할까요?')\">"
         f"<input type='hidden' name='lead_id' value='{lid}'>"
@@ -6405,9 +6553,9 @@ async def hist_important(page: int = Query(1)):
         return _html.escape(str(x if x is not None else ""))
 
     trs = "".join(
-        f"<tr><td>{mid}</td><td>{esc(ts)}</td><td><a href='/?id={esc(uid)}'>{esc(uid)}</a></td>"
+        f"<tr><td>{mid}</td><td>{esc(ts)}</td><td><a href='/admin/user?id={esc(uid)}'>{esc(uid)}</a></td>"
         f"<td>{esc(role)}</td><td>{esc(content[:120])}</td>"
-        f"<td style='white-space:nowrap'><a href='/?id={esc(uid)}' class='viewbtn'>채팅하기</a>"
+        f"<td style='white-space:nowrap'><a href='/admin/chat-test?id={esc(uid)}' class='viewbtn'>채팅하기</a>"
         f"<form method='post' action='/admin/history/messages/delete' style='margin:0;display:inline'"
         f" onsubmit=\"return confirm('삭제할까요?')\">"
         f"<input type='hidden' name='msg_id' value='{mid}'>"
@@ -6609,7 +6757,7 @@ async def hist_usage_user(id: str, page: int = Query(1)):
 
     return (_HIST_STYLE.format(title=f"고객 사용량 상세")
         + f"""<p style="font-size:13px">고객ID: <b>{esc(id)}</b> &nbsp;·&nbsp;
-        <a href='/?id={esc(id)}' class='viewbtn' style='padding:6px 12px'>채팅 보기</a></p>
+        <a href='/admin/chat-test?id={esc(id)}' class='viewbtn' style='padding:6px 12px'>채팅 보기</a></p>
         <div style="display:flex;gap:12px;margin:12px 0;flex-wrap:wrap">
          <div style="background:#f4f6f8;border-radius:8px;padding:12px 18px;text-align:center">
           <div style="font-size:22px;font-weight:bold;color:#1f3a5f">{cnt}</div><div style="font-size:12px;color:#666">호출 수</div></div>
