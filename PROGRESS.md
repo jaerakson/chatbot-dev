@@ -12,7 +12,7 @@
   6. CHANGELOG.md 프로젝트 실제 이력으로 재작성
 - 현재 상태: 커밋 완료 (faadfb9), 문서 업데이트 후 push 예정
 - 다음 할 일: 브라우저에서 카운트다운 동작 확인 + `/admin/crawl-status` 응답 확인
-- 푸시 여부: 미완료 (push 진행 중)
+- 푸시 여부: 원격 미연결 (로컬 커밋만 완료, 원격 연결 후 push 예정)
 - 관련 파일: app.py, README.md, CHANGELOG.md
 
 ## 2026-08-13 (작업 PC: 집) — admin 페이징/검색 + 패스워드 해싱
