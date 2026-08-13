@@ -236,6 +236,14 @@ async def startup_load_index():
     if missing:
         print(f"[경고] 임베딩 미완료 FAQ {missing}건 — python3 build_index.py 실행 필요")
     ensure_crawl_logs_table()
+    # DB에 저장된 마지막 크롤링 타임스탬프 복원 (재시작 후에도 스케줄 유지)
+    try:
+        _db_ts = get_setting("auto_crawl_last_ts") or ""
+        if _db_ts:
+            global _AUTO_CRAWL_LAST_TS
+            _AUTO_CRAWL_LAST_TS = float(_db_ts)
+    except (ValueError, TypeError):
+        pass
     threading.Thread(target=_auto_crawl_loop, daemon=True, name="auto-crawl").start()
 
 
@@ -1538,6 +1546,10 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
     # 현재 검색 모드
     retrieval_mode = get_setting("retrieval_mode", "rag")
 
+    # RAG 적용 최종 시점 (source별)
+    crawl_rag_at = (get_setting("last_crawl_time") or "")[:16]  # "2026-08-13 14:44"
+    faq_rag_at = (get_setting("last_faq_embed_at") or "")[:16]
+
     # 크롤링 시간 정보
     if crawl_time_row:
         from datetime import datetime
@@ -1826,6 +1838,11 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
  'RAG 모드로 전환하면 이 인덱스가 사용됩니다. 현재는 FULL 모드입니다.'
  '</div>' if retrieval_mode != 'rag' else ''}
 <p>임베딩 완료되어 RAG 검색에 사용되는 FAQ 목록입니다. (active + approved + 임베딩 완료)</p>
+<div style="background:#f0f4ff;border:1px solid #c5d5f5;border-radius:6px;padding:8px 14px;margin:8px 0;font-size:13px;color:#333;display:flex;gap:24px;align-items:center">
+ <b>RAG 적용 최종 시점</b>
+ <span><span style="color:#27ae60;font-weight:bold">크롤링</span> {crawl_rag_at or "기록 없음"}</span>
+ <span><span style="color:#2980b9;font-weight:bold">FAQ</span> {faq_rag_at or "기록 없음"}</span>
+</div>
 
 <div class="toolbar">
  <a href="/admin/faq/rag-csv" class="csvbtn">RAG CSV 다운로드</a>
@@ -2395,6 +2412,8 @@ async def admin_faq_manual_embed():
     """수동 FAQ 중 임베딩 미완료 건만 인코딩 + 인덱스 리로드."""
     enc_cnt, enc_sec = encode_missing()
     reload_index()
+    from datetime import datetime as _dt
+    set_setting("last_faq_embed_at", _dt.now().strftime("%Y-%m-%d %H:%M:%S"))
     return redirect_with_msg("/admin/faq#manual", "임베딩 완료")
 
 
@@ -2403,6 +2422,8 @@ async def admin_faq_manual_to_rag():
     """전체 FAQ 전체를 임베딩하여 RAG 인덱스에 등록."""
     enc_cnt, enc_sec = encode_missing()
     reload_index()
+    from datetime import datetime as _dt
+    set_setting("last_faq_embed_at", _dt.now().strftime("%Y-%m-%d %H:%M:%S"))
     print(f"[전체 RAG 등록] {enc_cnt}건 임베딩 · {enc_sec:.1f}초 → 인덱스 {len(INDEX['ids'])}건")
     return redirect_with_msg("/admin/faq#manual", "RAG 등록 완료")
 
@@ -3301,6 +3322,73 @@ def _get_auto_crawl_start_hour() -> int:
     return (night_start - offset) % 24
 
 
+def _get_next_crawl_dt() -> str:
+    """다음 자동 크롤링 예정 시각을 문자열로 반환. 비활성이면 빈 문자열."""
+    if get_setting("auto_crawl_enabled") != "1":
+        return ""
+    now_kst = datetime.datetime.now(tz=_CT_KST)
+    start_h = _get_auto_crawl_start_hour()
+    interval_h = int(get_setting("auto_crawl_interval_hours") or "0")
+    today_start = now_kst.replace(hour=start_h, minute=0, second=0, microsecond=0)
+
+    # 마지막 실행/저장 시각: DB 우선 (재시작 후에도 유지), 없으면 in-memory
+    last_ts = _AUTO_CRAWL_LAST_TS
+    db_ts_str = get_setting("auto_crawl_last_ts") or ""
+    if db_ts_str:
+        try:
+            db_ts = float(db_ts_str)
+            if db_ts > last_ts:
+                last_ts = db_ts
+        except (ValueError, TypeError):
+            pass
+
+    if interval_h > 0 and last_ts > 0:
+        next_ts = last_ts + interval_h * 3600
+        next_dt = datetime.datetime.fromtimestamp(next_ts, tz=_CT_KST)
+        if next_dt <= now_kst:
+            return "곧 실행 예정"
+        return next_dt.strftime("%Y-%m-%d %H:%M KST")
+    elif now_kst < today_start:
+        return today_start.strftime("%Y-%m-%d %H:%M KST")
+    elif last_ts == 0 or last_ts < today_start.timestamp():
+        return "곧 실행 예정"
+    else:
+        # 간격 없음, 내일 첫 실행
+        return (today_start + datetime.timedelta(days=1)).strftime("%Y-%m-%d %H:%M KST")
+
+
+def _get_next_crawl_unix() -> float:
+    """다음 자동 크롤링 예정 시각을 unix timestamp로 반환. 비활성이거나 없으면 0.0."""
+    if get_setting("auto_crawl_enabled") != "1":
+        return 0.0
+    now_kst = datetime.datetime.now(tz=_CT_KST)
+    start_h = _get_auto_crawl_start_hour()
+    interval_h = int(get_setting("auto_crawl_interval_hours") or "0")
+    today_start = now_kst.replace(hour=start_h, minute=0, second=0, microsecond=0)
+
+    last_ts = _AUTO_CRAWL_LAST_TS
+    db_ts_str = get_setting("auto_crawl_last_ts") or ""
+    if db_ts_str:
+        try:
+            db_ts = float(db_ts_str)
+            if db_ts > last_ts:
+                last_ts = db_ts
+        except (ValueError, TypeError):
+            pass
+
+    if interval_h > 0 and last_ts > 0:
+        next_ts = last_ts + interval_h * 3600
+        if next_ts <= time.time():
+            return 0.0  # 곧 실행 예정 → 카운트다운 불필요
+        return next_ts
+    elif now_kst < today_start:
+        return today_start.timestamp()
+    elif last_ts == 0 or last_ts < today_start.timestamp():
+        return 0.0  # 곧 실행 예정
+    else:
+        return (today_start + datetime.timedelta(days=1)).timestamp()
+
+
 def _auto_crawl_loop():
     """백그라운드 스레드: 매 60초마다 자동 크롤링 조건을 확인하고 실행."""
     global _AUTO_CRAWL_LAST_TS
@@ -3333,6 +3421,7 @@ def _auto_crawl_loop():
                 try:
                     msg = _run_crawl_job(trigger="auto")
                     _AUTO_CRAWL_LAST_TS = time.time()
+                    set_setting("auto_crawl_last_ts", str(_AUTO_CRAWL_LAST_TS))
                     set_setting("auto_crawl_last_result", f"{label} 완료 — {msg}")
                     print(f"[자동크롤링] 완료: {msg}")
                 except Exception as e:
@@ -3819,6 +3908,9 @@ async def admin_settings(tab: str = Query("chatbot")):
     auto_crawl_interval = int(get_setting("auto_crawl_interval_hours", "0") or "0")
     auto_crawl_last    = get_setting("auto_crawl_last_result", "")
     auto_crawl_start_h = _get_auto_crawl_start_hour()
+    next_crawl_time    = _get_next_crawl_dt()
+    next_crawl_unix_val = _get_next_crawl_unix()
+    crawl_in_progress_val = _CRAWL_IN_PROGRESS
     idx_count = len(INDEX["ids"])
     con = db()
     total_faq = con.execute("SELECT COUNT(*) FROM faq WHERE active=1").fetchone()[0]
@@ -4059,9 +4151,61 @@ async def admin_settings(tab: str = Query("chatbot")):
    예정: 매일 {auto_crawl_start_h:02d}:00 KST 첫 실행
    {f"→ {auto_crawl_interval}시간마다 반복" if auto_crawl_interval > 0 else "(반복 없음)"}
   </p>
-  <p class="info">마지막 자동 실행: {auto_crawl_last or "없음"}</p>
+  <div id="crawl-live-status">
+   <p class="info">마지막 자동 실행: <span id="crawl-last-result">{auto_crawl_last or "없음"}</span></p>
+   <p class="info" id="crawl-progress-row" style="display:none">⏳ <b>크롤링 진행 중...</b></p>
+   <p class="info" id="crawl-next-row" style="color:#27ae60;font-weight:bold">
+    {'▶ 다음 실행 예정: <span id="crawl-countdown">계산 중...</span>' if next_crawl_time else '<span id="crawl-countdown"></span>'}
+   </p>
+  </div>
  </div>
 </form>
+<script>
+(function() {{
+  var nextUnix = {next_crawl_unix_val};
+  var inProgress = {'true' if crawl_in_progress_val else 'false'};
+
+  function updateCountdown() {{
+    var el = document.getElementById('crawl-countdown');
+    if (!el) return;
+    if (nextUnix <= 0) {{ el.textContent = ''; return; }}
+    var diff = Math.floor(nextUnix - Date.now() / 1000);
+    if (diff <= 0) {{ el.textContent = '곧 실행 예정'; return; }}
+    var h = Math.floor(diff / 3600);
+    var m = Math.floor((diff % 3600) / 60);
+    var s = diff % 60;
+    el.textContent = (h ? h + '시간 ' : '') + m + '분 ' + s + '초 후 실행';
+  }}
+  setInterval(updateCountdown, 1000);
+  updateCountdown();
+
+  function applyState() {{
+    var pRow = document.getElementById('crawl-progress-row');
+    var nRow = document.getElementById('crawl-next-row');
+    if (pRow) pRow.style.display = inProgress ? '' : 'none';
+    if (nRow) nRow.style.display = inProgress ? 'none' : '';
+  }}
+  applyState();
+
+  function pollStatus() {{
+    fetch('/admin/crawl-status')
+      .then(function(r) {{ return r.json(); }})
+      .then(function(d) {{
+        var wasProgress = inProgress;
+        inProgress = d.in_progress;
+        nextUnix = d.next_crawl_unix || 0;
+        applyState();
+        if (wasProgress && !inProgress && d.last_result) {{
+          var el = document.getElementById('crawl-last-result');
+          if (el) el.textContent = d.last_result;
+        }}
+        setTimeout(pollStatus, inProgress ? 5000 : 30000);
+      }})
+      .catch(function() {{ setTimeout(pollStatus, 30000); }});
+  }}
+  setTimeout(pollStatus, inProgress ? 5000 : 30000);
+}})();
+</script>
 
 <div class="section-title">수동 크롤링</div>
 <form method="post" action="/admin/faq/crawl-run" style="margin:12px 0"
@@ -4473,6 +4617,10 @@ async def admin_save_auto_crawl(request: Request):
     set_setting("auto_crawl_enabled", enabled)
     set_setting("auto_crawl_offset_hours", str(offset))
     set_setting("auto_crawl_interval_hours", str(interval))
+    # 저장 시점부터 interval 카운트다운 시작
+    global _AUTO_CRAWL_LAST_TS
+    _AUTO_CRAWL_LAST_TS = time.time()
+    set_setting("auto_crawl_last_ts", str(_AUTO_CRAWL_LAST_TS))
     start_h = _get_auto_crawl_start_hour()
     rep = f", {interval}시간마다 반복" if interval > 0 else ", 1회만"
     return redirect_with_msg(
@@ -4907,17 +5055,42 @@ def _build_thread_chunks(lines, max_chars=6000):
     return chunks
 
 
+# ── 크롤링 상태 JSON API ─────────────────────────────────────────
+@app.get("/admin/crawl-status")
+async def admin_crawl_status():
+    """크롤링 진행 상태 + 다음 실행 unix timestamp를 JSON으로 반환."""
+    return {
+        "in_progress": _CRAWL_IN_PROGRESS,
+        "next_crawl_unix": _get_next_crawl_unix(),
+        "last_result": get_setting("auto_crawl_last_result", ""),
+        "auto_crawl_enabled": get_setting("auto_crawl_enabled") == "1",
+    }
+
+
 # ── 크롤링 로그 전용 페이지 ────────────────────────────────────────
 @app.get("/admin/crawl-logs", response_class=HTMLResponse)
-async def admin_crawl_logs(page: int = Query(1)):
+async def admin_crawl_logs(page: int = Query(1), status_filter: str = Query(""), trigger_filter: str = Query("")):
     per_page = 50
+    # 허용값 검증
+    if status_filter not in ("success", "fail", ""):
+        status_filter = ""
+    if trigger_filter not in ("manual", "auto", ""):
+        trigger_filter = ""
     con = db()
     try:
-        total = con.execute("SELECT COUNT(*) FROM crawl_logs").fetchone()[0]
+        where_parts, params = [], []
+        if status_filter:
+            where_parts.append("status = ?")
+            params.append(status_filter)
+        if trigger_filter:
+            where_parts.append("`trigger` = ?")
+            params.append(trigger_filter)
+        where_sql = ("WHERE " + " AND ".join(where_parts)) if where_parts else ""
+        total = con.execute(f"SELECT COUNT(*) FROM crawl_logs {where_sql}", params).fetchone()[0]
         rows = con.execute(
-            "SELECT run_at, trigger, faq_cnt, embed_cnt, rag_cnt, elapsed_sec, status, error_msg "
-            "FROM crawl_logs ORDER BY id DESC LIMIT ? OFFSET ?",
-            (per_page, (page - 1) * per_page)
+            f"SELECT run_at, `trigger`, faq_cnt, embed_cnt, rag_cnt, elapsed_sec, status, error_msg "
+            f"FROM crawl_logs {where_sql} ORDER BY id DESC LIMIT ? OFFSET ?",
+            params + [per_page, (page - 1) * per_page]
         ).fetchall()
     except Exception:
         total = 0
@@ -4954,20 +5127,44 @@ async def admin_crawl_logs(page: int = Query(1)):
     rows_html = "".join(_row_html(r) for r in rows) or \
         '<tr><td colspan="7" style="padding:12px;color:#888;text-align:center">크롤링 이력이 없습니다.</td></tr>'
 
+    filter_qs = ""
+    if status_filter:
+        filter_qs += f"&status_filter={status_filter}"
+    if trigger_filter:
+        filter_qs += f"&trigger_filter={trigger_filter}"
     nav_parts = []
     if page > 1:
-        nav_parts.append(f'<a href="/admin/crawl-logs?page={page-1}">&laquo; 이전</a>')
+        nav_parts.append(f'<a href="/admin/crawl-logs?page={page-1}{filter_qs}">&laquo; 이전</a>')
     for p in range(1, total_pages + 1):
         if abs(p - page) <= 2 or p == 1 or p == total_pages:
             if p == page:
                 nav_parts.append(f'<b style="padding:4px 8px;background:#1f3a5f;color:#fff;border-radius:4px">{p}</b>')
             else:
-                nav_parts.append(f'<a href="/admin/crawl-logs?page={p}" style="padding:4px 8px">{p}</a>')
+                nav_parts.append(f'<a href="/admin/crawl-logs?page={p}{filter_qs}" style="padding:4px 8px">{p}</a>')
         elif nav_parts and nav_parts[-1] != "...":
             nav_parts.append("...")
     if page < total_pages:
-        nav_parts.append(f'<a href="/admin/crawl-logs?page={page+1}">다음 &raquo;</a>')
+        nav_parts.append(f'<a href="/admin/crawl-logs?page={page+1}{filter_qs}">다음 &raquo;</a>')
     nav_html = f'<div style="text-align:center;margin:16px 0;font-size:13px">{" ".join(nav_parts)}</div>' if total_pages > 1 else ""
+
+    # 필터 폼 HTML
+    def _sel(val, cur): return ' selected' if val == cur else ''
+    filter_form = (
+        f'<form method="get" style="display:inline-flex;gap:8px;margin-bottom:12px;align-items:center">'
+        f'<select name="status_filter" style="padding:5px 8px;border:1px solid #bbb;border-radius:5px;font-size:13px">'
+        f'<option value=""{_sel("", status_filter)}>상태: 전체</option>'
+        f'<option value="success"{_sel("success", status_filter)}>완료</option>'
+        f'<option value="fail"{_sel("fail", status_filter)}>실패</option>'
+        f'</select>'
+        f'<select name="trigger_filter" style="padding:5px 8px;border:1px solid #bbb;border-radius:5px;font-size:13px">'
+        f'<option value=""{_sel("", trigger_filter)}>방식: 전체</option>'
+        f'<option value="manual"{_sel("manual", trigger_filter)}>수동</option>'
+        f'<option value="auto"{_sel("auto", trigger_filter)}>자동</option>'
+        f'</select>'
+        f'<button type="submit" style="padding:5px 14px;background:#1f3a5f;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:13px">필터</button>'
+        + (f'<a href="/admin/crawl-logs" style="padding:5px 10px;color:#666;font-size:13px;text-decoration:none">초기화</a>' if (status_filter or trigger_filter) else '')
+        + '</form>'
+    )
 
     return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <title>크롤링 로그 — 로마드(LOMAD)</title>
@@ -4982,6 +5179,7 @@ async def admin_crawl_logs(page: int = Query(1)):
 {_admin_nav('settings')}
 <p style="font-size:12px;color:#888">전체 {total}건 · 페이지 {page}/{total_pages}
  &nbsp; <a href="/admin/settings?tab=crawl">&larr; 챗봇 설정으로</a></p>
+{filter_form}
 {nav_html}
 <table>
 <tr>
@@ -6941,21 +7139,29 @@ def _run_qa_batch(batch_id, pairs, start_index=0):
 
 
 @app.get("/admin/qa-analysis", response_class=HTMLResponse)
-async def admin_qa_analysis(request: Request):
+async def admin_qa_analysis(request: Request, page: int = Query(1), search: str = Query("")):
     """상담 품질 분석 -- 업로드 폼 + 배치 목록."""
     _ensure_qa_analysis_tables()
     def esc(x):
         return _html.escape(str(x)) if x else ""
 
     con = db()
-    batches = con.execute(
-        "SELECT batch_id, filename, channel, total_pairs, processed, status, stats_json, created_at "
-        "FROM qa_analysis_batch ORDER BY created_at DESC LIMIT 20"
-    ).fetchall()
+    if search.strip():
+        batches = con.execute(
+            "SELECT batch_id, filename, channel, total_pairs, processed, status, stats_json, created_at "
+            "FROM qa_analysis_batch WHERE filename LIKE ? ORDER BY created_at DESC",
+            (f"%{search.strip()}%",)
+        ).fetchall()
+    else:
+        batches = con.execute(
+            "SELECT batch_id, filename, channel, total_pairs, processed, status, stats_json, created_at "
+            "FROM qa_analysis_batch ORDER BY created_at DESC"
+        ).fetchall()
     con.close()
+    paged_batches, batch_nav = paginate(batches, page, base_url=f"/admin/qa-analysis?search={quote_plus(search)}")
 
     batch_rows = ""
-    for b in batches:
+    for b in paged_batches:
         bid, fname, ch, total, proc, status, stats_json, created = b
         status_label = {"pending": "대기", "running": "진행중 (%d/%d)" % (proc, total),
                         "done": "완료", "error": "오류",
@@ -7006,6 +7212,7 @@ async def admin_qa_analysis(request: Request):
     if not batch_rows:
         batch_rows = '<tr><td colspan="7" style="text-align:center;color:#888">분석 이력이 없습니다</td></tr>'
 
+    qa_search_form = _search_form("/admin/qa-analysis", search, "파일명 검색")
     usd_to_krw_val = get_setting("usd_to_krw", str(_DEFAULT_USD_TO_KRW))
 
     page_html = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
@@ -7022,7 +7229,6 @@ async def admin_qa_analysis(request: Request):
  .btn:hover{background:#2a4f7f}
  .info{color:#666;font-size:13px;margin-top:8px}
 </style></head><body>
-<p><a href="/admin">&larr; 대시보드</a></p>
 <h2>상담 품질 분석</h2>
 %s
 <p class="info">상담사 CSV를 업로드하면 챗봇 답변과 비교하여 품질을 분석합니다.</p>
@@ -7039,10 +7245,13 @@ async def admin_qa_analysis(request: Request):
 </form>
 
 <h3>이전 분석 결과</h3>
+%s
+%s
 <table>
 <tr><th>배치 ID</th><th>파일명</th><th>채널</th><th>QA쌍</th><th>상태</th><th>일시</th><th>액션</th></tr>
 %s
 </table>
+%s
 
 <script>
 document.getElementById('csvFile').addEventListener('change', function(e) {
@@ -7075,7 +7284,7 @@ document.getElementById('qaForm').addEventListener('submit', function(e) {
   document.getElementById('submitBtn').textContent = '분석 중...';
 });
 </script>
-%s</body></html>""" % (_admin_nav('analysis'), batch_rows, usd_to_krw_val, toast_html())
+%s</body></html>""" % (_admin_nav('analysis'), qa_search_form, batch_nav, batch_rows, batch_nav, usd_to_krw_val, toast_html())
     return page_html
 
 
