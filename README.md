@@ -1,96 +1,111 @@
-# MultiAgent — Claude · Codex · Gemini Orchestration Starter
+# 로마드(LOMAD) 야간 상담 챗봇
 
-Claude Code를 오케스트레이터로 두고 Claude·Codex·Gemini를 워커로 호출하는 **파일 기반 멀티에이전트 시스템**.
+하이엔드 수입 가구·오디오·리빙 BNPL 커머스의 야간 자동 상담 챗봇.
+RAG + 프롬프트 캐싱 기반으로 카카오 오픈빌더와 연동되어 운영됩니다.
 
-## 핵심 아이디어
+---
 
-- **Orchestrator = Claude Code 세션** (이 폴더 안에서 실행 시 `CLAUDE.md` 자동 적용)
-- **Workers** = 외부 모델 호출. 모두 승인 게이트 통과 필요.
-  - `claude-main` — [strategist] 기획·설계·아키텍처·전략·디자인 방향·문체 글쓰기
-  - `codex-main` — [engineer·computer-use] 대규모 구현·테스트·로컬 검증·브라우저 자동화·이미지 생성
-  - `codex-critic` — [reviewer] 산출물 리뷰·비평 (Codex의 주된 역할)
-  - `gemini` — [multimodal] 이미지·긴 문서·제3자 시각의 검토
+## 기술 스택
 
-  슬롯→워커 배정의 정본은 `_shared/capability-profile.md`(가변층) — 신모델 출시 시 프로필만 갱신.
-- **Memory = filesystem.** 런타임 상태 없음. 모든 결정·승인·검증이 파일로 남는다.
+| 항목 | 내용 |
+|------|------|
+| 언어 | Python 3.9 |
+| 웹 프레임워크 | FastAPI |
+| DB | SQLite (WAL 모드) |
+| LLM | Anthropic Claude (기본: Haiku 4.5, 관리자에서 변경 가능) |
+| 임베딩 | nlpai-lab/KURE-v1 (1024차원, 한국어 특화) |
+| 배포 | Docker Compose |
 
-## 폴더 구조
+---
+
+## 주요 기능
+
+- **RAG 기반 FAQ 검색**: 유사도 임계값 기반 즉시답변 / RAG / Full 모드 자동 전환
+- **카카오 오픈빌더 연동**: `/skill` 엔드포인트, 야간 시간대 자동 감지
+- **자동 크롤링 스케줄러**: lomad.co.kr FAQ 자동 수집 + 임베딩, 반복 간격 설정 가능
+- **쿼리 확장**: 동의어 기반 검색 품질 향상
+- **QA 품질 분석**: 상담 이력 기반 자동 Q&A 추출 + 품질 점수화
+- **관리자 페이지**: FAQ 관리(수동/크롤링/RAG/동의어), 설정(챗봇/크롤링/프롬프트/API), 상담이력, 크롤링로그
+- **비용 관리**: 일일 비용 한도(KRW), 쿨다운, 실시간 비용 표시
+- **보안**: SHA-256+salt 패스워드 해싱, API 키 관리
+
+---
+
+## 디렉터리 구조
 
 ```
-<설치한-폴더>/
-├── CLAUDE.md              # 운영 규칙 전문 (이 폴더 안에서 claude 실행 시만 적용)
-├── _shared/
-│   ├── routing.md             # worker 선택 decision tree + 호출 명령
-│   ├── approval-policy.md     # 승인 게이트 정책 (claude-main 포함)
-│   ├── orchestrator-rules.md  # 세션 시작 시 자체 점검 규칙
-│   └── learnings.md           # 시스템 일반 재사용 교훈 (추적·공개, append-only)
-├── _templates/
-│   ├── task.md            # status, goal, constraints, planned_workers, workers_approved
-│   ├── context.md         # 현재 스냅샷 ≤ 1500자 / 300단어
-│   ├── worker-brief.md    # ≤ 1200자 / 240단어, target_repo + write_scope
-│   ├── worker-result.md   # Verification Checklist 포함
-│   ├── log.md             # append-only 이력
-│   └── task-folder.md     # 새 작업 폴더 생성 가이드
-└── tasks/                 # 작업별 폴더 (동적 생성)
-    └── <task-name>/
-        ├── task.md
-        ├── context.md
-        ├── log.md
-        ├── sources/       # 원본 자료 (선택)
-        ├── workers/<role>/
-        │   ├── brief.md
-        │   └── result.md
-        └── artifacts/     # 산출물 원본 (선택)
+chatbot-dev/
+  app.py              # FastAPI 메인 서버 (챗봇 + 관리자 + RAG 엔진 + QA 분석)
+  prompt.txt          # Full 모드 시스템 프롬프트 ({FAQ} 플레이스홀더)
+  prompt_rag.txt      # RAG 모드 시스템 프롬프트
+  build_index.py      # FAQ 임베딩 인덱스 빌더 (CLI)
+  ingest_kakao.py     # DB 초기화 + FAQ CSV 적재 + 카톡 원문 적재
+  data/faq.csv        # FAQ 시드 데이터
+  chatbot.db          # SQLite DB (git 미추적)
+  .env                # ANTHROPIC_API_KEY 등 (git 미추적)
+  Dockerfile
+  docker-compose.yml
+  DEPLOY.md           # 배포 가이드 (Docker, Caddy/nginx, 카카오 연동)
 ```
 
-> `_local/` (git 추적 안 함, clone 시 빈 폴더): 작성자의 **프로젝트 특화** 교훈
-> (`_local/learnings.md`)이 여기 쌓인다. 공개 starter에는 **시스템 일반** 교훈만
-> `_shared/learnings.md`로 배포된다. 분류 규칙은 `_shared/learnings.md` 헤더 참조.
+---
 
-## 사용 시작
+## 빠른 시작 (개발)
 
 ```bash
-cd <설치한-폴더>
-claude
+pip install -r requirements.txt
+
+python3 ingest_kakao.py init               # DB 초기화
+python3 ingest_kakao.py faq data/faq.csv   # FAQ 시드 적재
+python3 build_index.py                     # 임베딩 인덱스 빌드
+
+python3 -m uvicorn app:app --reload --port 8000
 ```
 
-자연어로 새 작업 요청:
-> "새 작업 만들어줘. 목표는 ○○이고 ○○ worker가 필요할 것 같아."
+- 챗봇: `http://localhost:8000/`
+- 관리자: `http://localhost:8000/admin`
 
-Orchestrator가 `_templates/task-folder.md` 가이드에 따라 작업 폴더 생성 → worker 승인 요청 → 진행.
+---
 
-## 모니터링 (선택) — mat
+## 배포
 
-작업 진행을 터미널에서 지켜보고 싶다면 **[mat](https://github.com/netwaif/mat)** (MultiAgent Tracker)를 함께 쓴다.
-한 작업의 워커 상태(대기·실행 중·완료·에러)·goal·로그를 한 화면에서 본다.
-시스템을 **읽기만** 한다 — 작업 생성·승인·워커 호출은 하지 않으므로, 켜두거나 꺼도 진행에 영향이 없다.
+Docker Compose 기반 배포는 [DEPLOY.md](./DEPLOY.md) 참고.
 
 ```bash
-brew install netwaif/tap/mat
-MAT_ROOT=<설치한-폴더> mat
+cp .env.example .env   # ANTHROPIC_API_KEY 입력
+docker compose up -d --build
 ```
 
-설치·키 조작 등 자세한 내용은 [mat 저장소](https://github.com/netwaif/mat) 참고.
+---
 
-> ⚠️ mat에서 워커 한 줄 목적이 ` ```yaml `로 보이면 **알려진 경미 이슈**(KI-1)다.
-> 시스템·진행에는 영향 없다. [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md) 참고.
+## 관리자 페이지 구조
 
-## 알려진 이슈
+| URL | 기능 |
+|-----|------|
+| `/admin` | 대시보드 (최근 상담, 비용 현황) |
+| `/admin/faq` | FAQ 관리 — 수동/크롤링/RAG/동의어 4탭 |
+| `/admin/settings` | 설정 — 챗봇/크롤링/프롬프트/API·보안 4탭 |
+| `/admin/history/*` | 상담 이력 (메시지/유저/리드/사용량) |
+| `/admin/crawl-logs` | 크롤링 실행 로그 (전체, 페이지네이션) |
+| `/admin/batch-extract` | Q&A 자동 추출 (pending 검토) |
+| `/admin/qa-analysis` | 상담 품질 분석 |
+| `/admin/sync-prices` | 가격 동기화 |
 
-해결·보류 중인 알려진 결함은 [`KNOWN_ISSUES.md`](./KNOWN_ISSUES.md)에 추적한다.
+---
 
-## 핵심 원칙
+## 주요 설정값 (관리자 > 설정)
 
-| 원칙 | 강제 방식 |
-|------|---------|
-| 모든 worker 호출 전 승인 | `task.md`의 `workers_approved` 필드 |
-| 측정 가능한 컨텍스트 한도 | `wc -m` / `wc -w`로 검증 |
-| append-only 로그 | `log.md` 수정·삭제 금지 |
-| 최소 worker set | `routing.md` decision tree로 강제 |
-| codex-main 외부 repo 쓰기 4-조건 | `target_repo` + `write_scope` + 승인 + log [APPROVAL] |
+| 설정 | 기본값 | 설명 |
+|------|--------|------|
+| `instant_threshold` | 0.92 | 즉시 답변 유사도 임계값 |
+| `rag_threshold` | 0.55 | RAG 모드 진입 임계값 |
+| `rag_top_k` | 5 | RAG 검색 상위 K건 |
+| `history_turns` | 10 | 대화 기억 턴 수 (2~30) |
+| `daily_cost_limit_krw` | 0 | 일일 비용 한도 KRW (0=무제한) |
+| `auto_crawl_enabled` | 0 | 자동 크롤링 ON/OFF |
 
-자세한 규칙은 [`CLAUDE.md`](./CLAUDE.md) 참고.
+---
 
 ## 라이선스
 
-개인 사용 및 학습 목적.
+비공개 — 로마드 내부 운영용.

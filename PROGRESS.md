@@ -1,5 +1,20 @@
 # PROGRESS.md
 
+## 2026-08-13 (작업 PC: 집) — 크롤링 실시간 카운트다운 + 문서 정비
+
+- 브랜치: main
+- 완료:
+  1. `_get_next_crawl_unix()` 헬퍼 추가 (unix timestamp 반환, L3360)
+  2. `GET /admin/crawl-status` JSON API 신설 (in_progress, next_crawl_unix, last_result)
+  3. 크롤링 탭 HTML 동적화: `id` 속성 부여 + JS setInterval 카운트다운 (매초 갱신)
+  4. 30초 주기 polling, 진행 중 5초 fast polling, 완료 시 결과 자동 갱신
+  5. README.md 전면 재작성 (멀티에이전트 스타터 내용 → 로마드 챗봇 프로젝트)
+  6. CHANGELOG.md 프로젝트 실제 이력으로 재작성
+- 현재 상태: 커밋 완료 (faadfb9), 문서 업데이트 후 push 예정
+- 다음 할 일: 브라우저에서 카운트다운 동작 확인 + `/admin/crawl-status` 응답 확인
+- 푸시 여부: 미완료 (push 진행 중)
+- 관련 파일: app.py, README.md, CHANGELOG.md
+
 ## 2026-08-13 (작업 PC: 집) — admin 페이징/검색 + 패스워드 해싱
 
 - 브랜치: main
