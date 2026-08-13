@@ -13,6 +13,7 @@
 /skill 엔드포인트는 카카오 오픈빌더 스킬과 동일한 JSON 형식을 사용하므로,
 나중에 ngrok으로 노출해 오픈빌더에 등록하면 코드 수정 없이 실제 카톡에 연결된다.
 """
+import asyncio
 import datetime
 import json
 import os
@@ -23,7 +24,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
+import hashlib
 import numpy as np
+from cryptography.fernet import Fernet
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, JSONResponse
@@ -32,7 +35,20 @@ from starlette.middleware.base import BaseHTTPMiddleware
 # .env 파일에서 환경변수 로드 (app.py와 같은 폴더의 .env)
 load_dotenv()
 if not os.environ.get("ANTHROPIC_API_KEY"):
-    print("[경고] ANTHROPIC_API_KEY가 없습니다. .env 파일을 확인하세요. (서버는 뜨지만 LLM 답변은 실패합니다)")
+    print("[정보] ANTHROPIC_API_KEY가 .env에 없습니다. DB 암호화 저장 키를 사용합니다.")
+
+# Fernet 암호화 초기화 — DB에 저장되는 API 키 암호화용
+_FERNET_KEY = os.environ.get("FERNET_KEY", "")
+if not _FERNET_KEY:
+    _FERNET_KEY = Fernet.generate_key().decode()
+    print(f"[경고] FERNET_KEY가 없습니다. .env에 아래 줄을 추가하세요:\nFERNET_KEY={_FERNET_KEY}")
+_fernet = Fernet(_FERNET_KEY.encode() if isinstance(_FERNET_KEY, str) else _FERNET_KEY)
+
+def encrypt_value(val: str) -> str:
+    return _fernet.encrypt(val.encode()).decode()
+
+def decrypt_value(val: str) -> str:
+    return _fernet.decrypt(val.encode()).decode()
 
 DB = os.environ.get("DB_PATH", "chatbot.db")
 HISTORY_TURNS_DEFAULT = 10  # 유저별로 기억할 최근 대화 수 (기본값, 관리자 설정에서 변경 가능)
@@ -53,6 +69,8 @@ _QA_ACTIVE_THREADS = {}    # batch_id -> 실행 중 스레드
 _QA_RETRY_PROGRESS = {}    # batch_id -> {"total": N, "done": M} (재분석 진행)
 _QA_LOCK = threading.Lock()  # 위 dict들에 대한 동시 접근 보호
 _EMBED_LOCK = threading.Lock()  # 임베딩 모델 동시 접근 보호
+_CRAWL_IN_PROGRESS = False      # 크롤링 중복 실행 방지
+_AUTO_CRAWL_LAST_TS = 0.0       # 마지막 자동 크롤링 unix timestamp
 
 def get_usd_to_krw() -> float:
     """DB에서 환율을 읽는다. 없으면 기본값."""
@@ -146,7 +164,7 @@ async def login_submit(request: Request):
     next_url = form.get("next") or "/"
     if not next_url.startswith("/"):
         next_url = "/"
-    if pwd == WEB_PASSWORD:
+    if pwd == (get_setting("web_password") or WEB_PASSWORD):
         resp = RedirectResponse(next_url, status_code=303)
         resp.set_cookie(_SESSION_COOKIE, _SESSION_TOKEN,
                         max_age=86400 * 7, httponly=True, samesite="lax")
@@ -179,6 +197,11 @@ async def startup_load_index():
     """서버 기동 시 FAG 임베딩 인덱스 + 임베딩 모델 로드."""
     reload_index()
     get_embed_model()  # 임베딩 모델 미리 로드 (첫 요청 지연 방지)
+    # .env의 ANTHROPIC_API_KEY가 있고 DB에 아직 없으면 자동 이전
+    env_key = os.environ.get("ANTHROPIC_API_KEY", "")
+    if env_key and not get_setting("anthropic_api_key_enc"):
+        set_setting("anthropic_api_key_enc", encrypt_value(env_key))
+        print("[정보] ANTHROPIC_API_KEY를 DB에 암호화 저장했습니다. .env에서 제거해도 됩니다.")
     # 임베딩 없는 FAQ가 있으면 경고
     con = db()
     try:
@@ -200,6 +223,8 @@ async def startup_load_index():
     con.close()
     if missing:
         print(f"[경고] 임베딩 미완료 FAQ {missing}건 — python3 build_index.py 실행 필요")
+    ensure_crawl_logs_table()
+    threading.Thread(target=_auto_crawl_loop, daemon=True, name="auto-crawl").start()
 
 
 @app.on_event("startup")
@@ -216,12 +241,28 @@ async def _cleanup_stale_qa_batches():
         pass
 
 
+def get_api_key() -> str:
+    """DB 우선(복호화), 없으면 환경변수 fallback."""
+    enc = get_setting("anthropic_api_key_enc")
+    if enc:
+        try:
+            return decrypt_value(enc)
+        except Exception:
+            pass
+    return os.environ.get("ANTHROPIC_API_KEY", "")
+
+
 _client = None
+_client_key_hash = ""
+
 def get_client():
-    """Claude 클라이언트 지연 초기화 — 키가 없어도 서버는 뜨고, 응급 경로는 동작한다."""
-    global _client
-    if _client is None:
-        _client = anthropic.Anthropic(timeout=30.0)  # 30초 타임아웃
+    """Claude 클라이언트 — 키 변경 감지 시 재생성, 같으면 캐시 재사용."""
+    global _client, _client_key_hash
+    key = get_api_key()
+    key_hash = hashlib.sha256(key.encode()).hexdigest()[:16]
+    if _client is None or _client_key_hash != key_hash:
+        _client = anthropic.Anthropic(api_key=key, timeout=30.0)
+        _client_key_hash = key_hash
     return _client
 
 PHONE_RE = re.compile(r"01[016789][-\s.]?\d{3,4}[-\s.]?\d{4}")
@@ -333,7 +374,8 @@ def encode_missing() -> tuple:
     t0 = time.time()
     model = get_embed_model()
     texts = [f"passage: {q}" for _, q in rows]
-    vecs = model.encode(texts, normalize_embeddings=True, batch_size=32)
+    with _EMBED_LOCK:
+        vecs = model.encode(texts, normalize_embeddings=True, batch_size=32)
     con = db()
     for (fid, _), v in zip(rows, vecs):
         con.execute("UPDATE faq SET embedding=? WHERE id=?", (v.astype(np.float32).tobytes(), fid))
@@ -496,6 +538,20 @@ def paginate(items, page, per_page=PER_PAGE, base_url="", param_name="page", url
         f'{" ".join(nav_parts)}</div>'
     )
     return paged, nav_html
+
+def _admin_nav(active: str = "") -> str:
+    """모든 admin 페이지 상단 공통 네비게이션 HTML."""
+    items = [
+        ("faq",      "/admin/faq",        "FAQ 관리"),
+        ("settings", "/admin/settings",   "챗봇 설정"),
+        ("analysis", "/admin/qa-analysis","품질 분석"),
+        ("dashboard","/admin",            "대시보드"),
+    ]
+    links = ""
+    for key, url, label in items:
+        style = "font-weight:bold;color:#1f3a5f" if active == key else "color:#2456a6"
+        links += f'<a href="{url}" style="{style};text-decoration:none;margin-right:16px">{label}</a>'
+    return f'<div style="border-bottom:2px solid #dde3e9;padding:10px 0;margin-bottom:20px">{links}</div>'
 
 def load_faq_text() -> str:
     con = db()
@@ -681,6 +737,23 @@ def ensure_synonyms_table():
         "synonyms TEXT NOT NULL, "
         "updated_at TEXT DEFAULT (datetime('now','localtime')))"
     )
+    con.commit()
+    con.close()
+
+def ensure_crawl_logs_table():
+    """crawl_logs 테이블이 없으면 생성."""
+    con = db()
+    con.execute("""CREATE TABLE IF NOT EXISTS crawl_logs (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_at      TEXT NOT NULL,
+        trigger     TEXT NOT NULL DEFAULT 'manual',
+        faq_cnt     INTEGER DEFAULT 0,
+        embed_cnt   INTEGER DEFAULT 0,
+        rag_cnt     INTEGER DEFAULT 0,
+        elapsed_sec REAL DEFAULT 0,
+        status      TEXT NOT NULL DEFAULT 'success',
+        error_msg   TEXT
+    )""")
     con.commit()
     con.close()
 
@@ -1313,7 +1386,7 @@ from fastapi import Form, Query, UploadFile, File
 
 
 @app.get("/admin/faq", response_class=HTMLResponse)
-async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Query(1), rsearch: str = Query("")):
+async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Query(1), rsearch: str = Query(""), msearch: str = Query(""), csearch: str = Query(""), tab: str = Query("")):
     con = db()
     # active/source 컬럼 자동 추가 (구버전 DB 호환)
     try:
@@ -1335,9 +1408,17 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
     manual_rows = con.execute(
         "SELECT id, question, answer, active FROM faq WHERE source='manual' ORDER BY id"
     ).fetchall()
+    total_manual_cnt = len(manual_rows)
+    if msearch.strip():
+        _ms = msearch.strip().lower()
+        manual_rows = [r for r in manual_rows if _ms in (r[1] or '').lower() or _ms in (r[2] or '').lower()]
     crawl_rows = con.execute(
         "SELECT id, question, answer, active FROM faq WHERE source='crawl' ORDER BY id"
     ).fetchall()
+    total_crawl_cnt = len(crawl_rows)
+    if csearch.strip():
+        _cs = csearch.strip().lower()
+        crawl_rows = [r for r in crawl_rows if _cs in (r[1] or '').lower() or _cs in (r[2] or '').lower()]
     crawl_on = con.execute(
         "SELECT value FROM settings WHERE key='crawl_faq_enabled'"
     ).fetchone()
@@ -1395,6 +1476,13 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
         ).fetchall()
     except sqlite3.OperationalError:
         rag_rows = []
+    try:
+        crawl_log_rows = con.execute(
+            "SELECT run_at, trigger, faq_cnt, embed_cnt, rag_cnt, elapsed_sec, status, error_msg "
+            "FROM crawl_logs ORDER BY id DESC LIMIT 20"
+        ).fetchall()
+    except Exception:
+        crawl_log_rows = []
     con.close()
     # RAG 검색 필터링
     if rsearch.strip():
@@ -1431,6 +1519,32 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
             crawl_info = f"마지막 크롤링: {crawl_dt}"
     else:
         crawl_info = "아직 크롤링한 적 없음"
+
+    # 크롤링 로그 HTML 생성
+    _crawl_log_html = ""
+    for _row in crawl_log_rows:
+        _rat, _trg, _fc, _ec, _rc, _el, _st, _em = _row
+        _trg_badge = (
+            '<span style="background:#3498db;color:#fff;padding:1px 5px;border-radius:3px;font-size:11px">수동</span>'
+            if _trg == "manual" else
+            '<span style="background:#95a5a6;color:#fff;padding:1px 5px;border-radius:3px;font-size:11px">자동</span>'
+        )
+        _st_html = (
+            '<span style="color:#27ae60">완료</span>'
+            if _st == "success" else
+            '<span style="color:#c0392b" title="' + _html.escape(str(_em or "")) + '">실패</span>'
+        )
+        _crawl_log_html += (
+            '<tr>'
+            '<td style="padding:2px 6px">' + (_rat or "")[:16] + '</td>'
+            '<td style="padding:2px 6px">' + _trg_badge + '</td>'
+            '<td style="padding:2px 6px;text-align:right">' + (str(_fc) if _fc else "-") + '</td>'
+            '<td style="padding:2px 6px;text-align:right">' + (str(_ec) if _ec else "-") + '</td>'
+            '<td style="padding:2px 6px;text-align:right">' + (str(_rc) if _rc else "-") + '</td>'
+            '<td style="padding:2px 6px;text-align:right">' + (f"{_el:.1f}초" if _el else "-") + '</td>'
+            '<td style="padding:2px 6px">' + _st_html + '</td>'
+            '</tr>'
+        )
 
     rows = manual_rows
     active_cnt = sum(1 for r in rows if r[3])
@@ -1474,19 +1588,21 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
         if total_pages <= 1:
             return paged, ""
         _crs = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
+        _css_cp = f'&csearch={quote(csearch.strip())}' if csearch.strip() else ''
+        _mss_cp = f'&msearch={quote(msearch.strip())}' if msearch.strip() else ''
         nav_parts = []
         if cur_page > 1:
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page-1}&rpage={rpage}{_crs}#crawl">&laquo; 이전</a>')
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page-1}&rpage={rpage}{_crs}{_mss_cp}{_css_cp}#crawl">&laquo; 이전</a>')
         for p in range(1, total_pages + 1):
             if abs(p - cur_page) <= 3 or p == 1 or p == total_pages:
                 if p == cur_page:
                     nav_parts.append(f'<b style="padding:4px 8px;background:#1f3a5f;color:#fff;border-radius:4px">{p}</b>')
                 else:
-                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={p}&rpage={rpage}{_crs}#crawl" style="padding:4px 8px">{p}</a>')
+                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={p}&rpage={rpage}{_crs}{_mss_cp}{_css_cp}#crawl" style="padding:4px 8px">{p}</a>')
             elif nav_parts and nav_parts[-1] != "...":
                 nav_parts.append("...")
         if cur_page < total_pages:
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page+1}&rpage={rpage}{_crs}#crawl">다음 &raquo;</a>')
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cur_page+1}&rpage={rpage}{_crs}{_mss_cp}{_css_cp}#crawl">다음 &raquo;</a>')
         nav_html = (
             f'<div style="text-align:center;margin:16px 0;font-size:13px">'
             f'<span style="color:#888;margin-right:12px">{total}건 중 {start+1}~{min(start+PER_PAGE, total)}</span>'
@@ -1503,7 +1619,9 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
         return _html.escape(str(x if x is not None else ""))
 
     _mrs = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
-    paged_manual, manual_nav = paginate(rows, page, base_url=f"/admin/faq?cpage={cpage}&rpage={rpage}{_mrs}", url_hash="#manual")
+    _mss = f'&msearch={quote(msearch.strip())}' if msearch.strip() else ''
+    _css = f'&csearch={quote(csearch.strip())}' if csearch.strip() else ''
+    paged_manual, manual_nav = paginate(rows, page, base_url=f"/admin/faq?cpage={cpage}&rpage={rpage}{_mrs}{_mss}{_css}", url_hash="#manual")
 
     def _manual_tr(fid, q, a, act):
         status = "사용" if act else "미사용"
@@ -1539,22 +1657,22 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
         paged = items[start:start + PER_PAGE]
         if total_pages <= 1:
             return paged, ""
+        _rp = (f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else '') + \
+              (f'&msearch={quote(msearch.strip())}' if msearch.strip() else '') + \
+              (f'&csearch={quote(csearch.strip())}' if csearch.strip() else '')
         nav_parts = []
         if cur_page > 1:
-            _rs_param = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page-1}{_rs_param}#rag">&laquo; 이전</a>')
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page-1}{_rp}#rag">&laquo; 이전</a>')
         for p in range(1, total_pages + 1):
             if abs(p - cur_page) <= 3 or p == 1 or p == total_pages:
-                _rs_param = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
                 if p == cur_page:
                     nav_parts.append(f'<b style="padding:4px 8px;background:#1f3a5f;color:#fff;border-radius:4px">{p}</b>')
                 else:
-                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={p}{_rs_param}#rag" style="padding:4px 8px">{p}</a>')
+                    nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={p}{_rp}#rag" style="padding:4px 8px">{p}</a>')
             elif nav_parts and nav_parts[-1] != "...":
                 nav_parts.append("...")
         if cur_page < total_pages:
-            _rs_param = f'&rsearch={quote(rsearch.strip())}' if rsearch.strip() else ''
-            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page+1}{_rs_param}#rag">다음 &raquo;</a>')
+            nav_parts.append(f'<a href="/admin/faq?page={page}&cpage={cpage}&rpage={cur_page+1}{_rp}#rag">다음 &raquo;</a>')
         nav_html = (
             f'<div style="text-align:center;margin:16px 0;font-size:13px">'
             f'<span style="color:#888;margin-right:12px">{total}건 중 {start+1}~{min(start+PER_PAGE, total)}</span>'
@@ -1587,8 +1705,30 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
         _rag_tr(fid, src, q, a) for fid, src, q, a in paged_rag
     ) or "<tr><td colspan=6 style='color:#888'>임베딩된 FAQ가 없습니다.</td></tr>"
 
+    # 동의어 데이터 로드 (synonyms 탭)
+    ensure_synonyms_table()
+    _syn_con = db()
+    syn_list = _syn_con.execute("SELECT keyword, synonyms, updated_at FROM synonyms ORDER BY keyword").fetchall()
+    _syn_con.close()
+    syn_rows_html = ''.join(
+        f'<tr data-kw="{kw}"><td style="padding:6px 8px;font-weight:bold">{kw}</td>'
+        f'<td style="padding:6px 8px"><input type="text" value="{syn}" style="width:100%;padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:13px" data-syn-input></td>'
+        f'<td style="padding:6px 8px;white-space:nowrap"><button class="edt" style="padding:4px 10px;font-size:12px" onclick="saveSynonym(this)">저장</button> '
+        f'<button class="del" style="padding:4px 10px;font-size:12px" onclick="deleteSynonym(this)">삭제</button></td></tr>'
+        for kw, syn, _ in syn_list
+    ) if syn_list else '<tr><td colspan="3" style="padding:12px;color:#888;text-align:center">등록된 동의어가 없습니다. "동의어 빌드"를 실행해보세요.</td></tr>'
+
     # 기본 탭 결정
-    default_tab = "rag" if (retrieval_mode == "rag" or rsearch.strip()) else "manual"
+    if tab == "synonyms":
+        default_tab = "synonyms"
+    elif csearch.strip():
+        default_tab = "crawl"
+    elif rsearch.strip():
+        default_tab = "rag"
+    elif msearch.strip():
+        default_tab = "manual"
+    else:
+        default_tab = "rag" if retrieval_mode == "rag" else "manual"
     mode_badge = ('[RAG 모드] ' if retrieval_mode == "rag" else '[FULL 모드] ')
     mode_badge_color = "#2980b9" if retrieval_mode == "rag" else "#e67e22"
 
@@ -1626,6 +1766,7 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
  #searchResults table th{{background:#2c3e50}}
 </style></head><body>
 <h2>FAQ 관리 <span class="mode-badge" style="background:{mode_badge_color}">{mode_badge}</span></h2>
+{_admin_nav('faq')}
 {'<div style="background:#fff3cd;border:1px solid #ffc107;border-radius:8px;padding:12px 16px;margin:12px 0">'
  f'승인 대기 <b>{pending_cnt}건</b>이 있습니다. '
  f'<a href="/admin/batch-extract/pending" style="color:#856404;font-weight:bold">검토하기 &rarr;</a>'
@@ -1635,7 +1776,8 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
 <div class="tab-bar">
  <div class="tab-btn{' active' if default_tab=='rag' else ''}" onclick="switchTab('rag')">RAG 인덱스 ({len(rag_rows)})</div>
  <div class="tab-btn{' active' if default_tab=='manual' else ''}" onclick="switchTab('manual')">전체 FAQ ({len(rows)})</div>
- <div class="tab-btn" onclick="switchTab('crawl')">크롤링 FAQ ({len(crawl_rows)})</div>
+ <div class="tab-btn{' active' if default_tab=='crawl' else ''}" onclick="switchTab('crawl')">크롤링 FAQ ({total_crawl_cnt}{"→" + str(len(crawl_rows)) + "건" if csearch.strip() else ""})</div>
+ <div class="tab-btn{' active' if default_tab=='synonyms' else ''}" onclick="switchTab('synonyms')">동의어</div>
 </div>
 
 <!-- RAG 인덱스 탭 -->
@@ -1730,14 +1872,24 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
 
 <!-- 전체 FAQ 탭 -->
 <div id="tab-manual" class="tab-content{' active' if default_tab=='manual' else ''}">
-<h3>표준답변 목록 (수동 {len(rows)}개 · 대기 {pending_cnt}개)</h3>
+<h3>표준답변 목록 {"<b style='color:#2980b9'>" + str(len(rows)) + "건 검색됨</b> / " if msearch.strip() else ""}수동 {total_manual_cnt}개 · 대기 {pending_cnt}개</h3>
 <div class="toolbar">
  <select id="filterStatus" onchange="filterFaq()">
   <option value="all">전체</option>
   <option value="1">사용</option>
   <option value="0">미사용</option>
  </select>
- <input type="text" id="searchBox" placeholder="질문 또는 답변 검색..." oninput="filterFaq()">
+ <form method="get" action="/admin/faq" style="margin:0;display:flex;gap:4px;align-items:center">
+  <input type="hidden" name="page" value="1">
+  <input type="hidden" name="cpage" value="{cpage}">
+  <input type="hidden" name="rpage" value="{rpage}">
+  {'<input type="hidden" name="rsearch" value="' + _html.escape(rsearch) + '">' if rsearch.strip() else ''}
+  {'<input type="hidden" name="csearch" value="' + _html.escape(csearch) + '">' if csearch.strip() else ''}
+  <input type="text" name="msearch" id="searchBox" value="{_html.escape(msearch)}" placeholder="질문/답변 검색..."
+         style="padding:6px 10px;border:1px solid #bbb;border-radius:6px;font-size:13px;width:180px">
+  <button class="csvbtn" style="padding:6px 12px">검색</button>
+  {'<a href="/admin/faq#manual" class="csvbtn" style="background:#888;padding:6px 12px">초기화</a>' if msearch.strip() else ''}
+ </form>
  <a href="/admin/faq/csv" class="csvbtn">CSV 내려받기</a>
  <button class="csvbtn" onclick="document.getElementById('csvFile').click()">CSV 올리기 (교체)</button>
  <form id="csvForm" method="post" action="/admin/faq/upload" enctype="multipart/form-data" style="display:none">
@@ -1788,7 +1940,7 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
 </div>
 
 <!-- 크롤링 FAQ 탭 -->
-<div id="tab-crawl" class="tab-content">
+<div id="tab-crawl" class="tab-content{' active' if default_tab=='crawl' else ''}">
 <h3>크롤링 FAQ (홈페이지 수집)</h3>
 <p>수동 FAQ에서 답변을 찾지 못할 때 참고하는 보조 지식입니다.
 <b>크롤링 FAQ가 꺼져 있으면</b> 챗봇에 전달되지 않아 토큰 비용이 절감됩니다.</p>
@@ -1816,12 +1968,41 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
 <p style="font-size:12px;color:#888">{crawl_info}</p>
 <p style="font-size:12px;color:#888">{crawl_stats}</p>
 <p style="font-size:12px;color:#888">{crawl_emb_info}</p>
-<p style="font-size:12px;color:#888">전체 {len(crawl_rows)}개 / 사용 {crawl_active}개 / 미사용 {crawl_inactive}개</p>
+<details style="margin:6px 0 4px 0">
+<summary style="cursor:pointer;font-size:12px;color:#555;font-weight:bold;user-select:none">
+ 크롤링 실행 이력 ({len(crawl_log_rows)}건)
+</summary>
+<div style="overflow-x:auto;margin-top:4px">
+<table style="font-size:12px;border-collapse:collapse;min-width:480px">
+<tr style="background:#f5f5f5">
+ <th style="padding:3px 6px;text-align:left">시각</th>
+ <th style="padding:3px 6px;text-align:left">방식</th>
+ <th style="padding:3px 6px;text-align:right">FAQ</th>
+ <th style="padding:3px 6px;text-align:right">임베딩</th>
+ <th style="padding:3px 6px;text-align:right">RAG</th>
+ <th style="padding:3px 6px;text-align:right">소요</th>
+ <th style="padding:3px 6px;text-align:left">상태</th>
+</tr>
+{_crawl_log_html if crawl_log_rows else '<tr><td colspan="7" style="padding:6px;color:#aaa;text-align:center">실행 이력 없음</td></tr>'}
+</table>
+</div>
+</details>
+<p style="font-size:12px;color:#888">{"<b style='color:#2980b9'>" + str(len(crawl_rows)) + "건 검색됨</b> / " if csearch.strip() else ""}전체 {total_crawl_cnt}개 / 사용 {crawl_active}개 / 미사용 {crawl_inactive}개</p>
 <div class="toolbar">
  <select id="crawlFilter" onchange="filterCrawl()">
   <option value="all">전체</option><option value="1">사용</option><option value="0">미사용</option>
  </select>
- <input type="text" id="crawlSearch" placeholder="크롤링 FAQ 검색..." oninput="filterCrawl()">
+ <form method="get" action="/admin/faq" style="margin:0;display:flex;gap:4px;align-items:center">
+  <input type="hidden" name="page" value="{page}">
+  <input type="hidden" name="cpage" value="1">
+  <input type="hidden" name="rpage" value="{rpage}">
+  {'<input type="hidden" name="rsearch" value="' + _html.escape(rsearch) + '">' if rsearch.strip() else ''}
+  {'<input type="hidden" name="msearch" value="' + _html.escape(msearch) + '">' if msearch.strip() else ''}
+  <input type="text" name="csearch" id="crawlSearch" value="{_html.escape(csearch)}" placeholder="질문/답변 검색..."
+         style="padding:6px 10px;border:1px solid #bbb;border-radius:6px;font-size:13px;width:180px">
+  <button class="csvbtn" style="padding:6px 12px">검색</button>
+  {'<a href="/admin/faq#crawl" class="csvbtn" style="background:#888;padding:6px 12px">초기화</a>' if csearch.strip() else ''}
+ </form>
 </div>
 <form id='crawlEmbForm' method='post' action='/admin/faq/embed-selected'
  onsubmit="this.querySelector('button').textContent='임베딩 중...';this.querySelector('button').disabled=true;return true;"></form>
@@ -1838,6 +2019,47 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
 {crawl_table_rows}
 </table>
 {crawl_nav}
+</div>
+
+<!-- 동의어 탭 -->
+<div id="tab-synonyms" class="tab-content{' active' if default_tab=='synonyms' else ''}">
+<h3>동의어 관리</h3>
+<p style="font-size:12px;color:#888">크롤링 FAQ 질문에 동의어를 추가하여 RAG 검색 정확도를 높입니다.<br>
+동의어는 다음 크롤링 실행 시 FAQ 질문에 자동 반영됩니다.</p>
+
+<div style="margin:12px 0">
+ <button class="edt" id="synExtractBtn" onclick="extractSynonyms()" style="background:#2980b9;padding:8px 18px">동의어 빌드</button>
+ <span style="font-size:12px;color:#888;margin-left:8px">Haiku 1회 호출 · 예상 비용 ~₩10</span>
+</div>
+<div id="synExtractResult" style="display:none;margin:12px 0">
+ <div style="background:#f4f6f8;border-radius:8px;padding:0;overflow:hidden">
+  <table style="width:100%;border-collapse:collapse;font-size:13px" id="synSuggestTable">
+   <thead><tr style="background:#e8ecf0"><th style="padding:8px;text-align:left">카테고리</th><th style="padding:8px;text-align:left">현재 동의어</th><th style="padding:8px;text-align:left">추천 동의어</th><th style="padding:8px;width:80px">액션</th></tr></thead>
+   <tbody id="synSuggestBody"></tbody>
+  </table>
+ </div>
+ <div style="text-align:right;margin:8px 0">
+  <span id="synExtractCost" style="font-size:12px;color:#888"></span>
+  <button class="edt" onclick="applyAllSynonyms()" style="margin-left:8px;background:#27ae60;padding:6px 16px">전체 적용</button>
+ </div>
+</div>
+
+<h4 style="color:#1f3a5f;border-bottom:2px solid #1f3a5f;padding-bottom:4px;margin:20px 0 12px">등록된 동의어</h4>
+<div style="background:#f4f6f8;border-radius:8px;padding:0;overflow:hidden">
+<table style="width:100%;border-collapse:collapse;font-size:13px">
+ <thead><tr style="background:#e8ecf0"><th style="padding:8px;text-align:left">키워드</th><th style="padding:8px;text-align:left">동의어 (편집 가능)</th><th style="padding:8px;width:120px">액션</th></tr></thead>
+ <tbody id="synCurrentBody">
+  {syn_rows_html}
+ </tbody>
+</table>
+</div>
+
+<h4 style="color:#1f3a5f;border-bottom:2px solid #1f3a5f;padding-bottom:4px;margin:20px 0 12px">수동 추가</h4>
+<div style="display:flex;gap:8px;align-items:center;margin:8px 0">
+ <input type="text" id="synNewKw" placeholder="키워드" style="padding:6px 10px;border:1px solid #ccc;border-radius:4px;width:120px;font-size:13px">
+ <input type="text" id="synNewVal" placeholder="동의어 (공백 구분)" style="padding:6px 10px;border:1px solid #ccc;border-radius:4px;flex:1;font-size:13px">
+ <button class="edt" style="padding:6px 14px;font-size:13px;background:#1f3a5f" onclick="addSynonym()">추가</button>
+</div>
 </div>
 
 <!-- 수정 모달 (수동/크롤링) -->
@@ -1872,7 +2094,7 @@ async def admin_faq(page: int = Query(1), cpage: int = Query(1), rpage: int = Qu
 <script>
 function switchTab(tab){{
  document.querySelectorAll('.tab-btn').forEach(function(b,i){{
-  var tabs=['rag','manual','crawl'];
+  var tabs=['rag','manual','crawl','synonyms'];
   b.classList.toggle('active', tabs[i]===tab);
  }});
  document.querySelectorAll('.tab-content').forEach(function(c){{ c.classList.remove('active'); }});
@@ -1882,7 +2104,8 @@ function switchTab(tab){{
 // URL 해시로 탭 복원
 (function(){{
  var hash=location.hash.replace('#','');
- if(['rag','manual','crawl'].indexOf(hash)>=0) switchTab(hash);
+ if(['rag','manual','crawl','synonyms'].indexOf(hash)>=0) switchTab(hash);
+ else if(location.search.indexOf('tab=synonyms')>=0) switchTab('synonyms');
 }})();
 
 function openEdit(id, btn){{
@@ -1895,24 +2118,16 @@ function openEdit(id, btn){{
 function closeEdit(){{ document.getElementById('editModal').style.display='none'; }}
 function filterFaq(){{
  var status=document.getElementById('filterStatus').value;
- var keyword=document.getElementById('searchBox').value.toLowerCase();
  document.querySelectorAll('.faqrow').forEach(function(tr){{
   var act=tr.getAttribute('data-active');
-  var text=tr.textContent.toLowerCase();
-  var showStatus=(status==='all'||act===status);
-  var showSearch=(!keyword||text.indexOf(keyword)>=0);
-  tr.style.display=(showStatus&&showSearch)?'':'none';
+  tr.style.display=(status==='all'||act===status)?'':'none';
  }});
 }}
 function filterCrawl(){{
  var status=document.getElementById('crawlFilter').value;
- var keyword=document.getElementById('crawlSearch').value.toLowerCase();
  document.querySelectorAll('.crawlrow').forEach(function(tr){{
   var act=tr.getAttribute('data-active');
-  var text=tr.textContent.toLowerCase();
-  var showStatus=(status==='all'||act===status);
-  var showSearch=(!keyword||text.indexOf(keyword)>=0);
-  tr.style.display=(showStatus&&showSearch)?'':'none';
+  tr.style.display=(status==='all'||act===status)?'':'none';
  }});
 }}
 function runSearchTest(){{
@@ -2022,6 +2237,88 @@ function submitManualEmb(){{submitFormWithChecked('manualEmbForm','manual-chk');
 function submitManualDel(){{submitFormWithChecked('manualDelForm','manual-chk');}}
 function submitCrawlEmb(){{submitFormWithChecked('crawlEmbForm','crawl-chk');}}
 function submitCrawlDel(){{submitFormWithChecked('crawlDelForm','crawl-chk');}}
+// ── 동의어 탭 JS ──
+async function extractSynonyms(){{
+  var btn=document.getElementById('synExtractBtn');
+  btn.textContent='추출 중...';btn.disabled=true;
+  try{{
+    var r=await fetch('/admin/synonyms/extract',{{method:'POST'}});
+    var d=await r.json();
+    if(d.error){{showToast(d.error,'error');return;}}
+    document.getElementById('synExtractCost').textContent='비용: ₩'+d.cost_krw;
+    var tb=document.getElementById('synSuggestBody');tb.innerHTML='';
+    d.results.forEach(function(item){{
+      var tr=document.createElement('tr');
+      tr.dataset.keyword=item.keyword;tr.dataset.suggested=item.suggested;
+      tr.innerHTML='<td style="padding:6px 8px;font-weight:bold">'+item.keyword+'</td>'
+        +'<td style="padding:6px 8px;color:#888">'+(item.current||'(없음)')+'</td>'
+        +'<td style="padding:6px 8px"><input type="text" value="'+item.suggested+'" style="width:100%;padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:13px" data-sug-input></td>'
+        +'<td style="padding:6px 8px">'+(item.changed?'<button class="edt" style="padding:4px 10px;font-size:12px;background:#27ae60" onclick="applySingle(this)">적용</button>':'<span style="color:#888">-</span>')+'</td>';
+      tb.appendChild(tr);
+    }});
+    document.getElementById('synExtractResult').style.display='block';
+    showToast('동의어 추출 완료','success');
+  }}catch(e){{showToast('추출 실패: '+e,'error');}}
+  finally{{btn.textContent='동의어 빌드';btn.disabled=false;}}
+}}
+async function applySingle(btn){{
+  var tr=btn.closest('tr');
+  var kw=tr.dataset.keyword;
+  var syn=tr.querySelector('[data-sug-input]').value.trim();
+  if(!syn)return;
+  var r=await fetch('/admin/synonyms/apply',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw,synonyms:syn}})}});
+  var d=await r.json();
+  if(d.ok){{showToast(kw+' 적용 완료','success');btn.textContent='완료';btn.disabled=true;btn.style.background='#999';refreshCurrentTable();}}
+}}
+async function applyAllSynonyms(){{
+  var rows=document.querySelectorAll('#synSuggestBody tr');
+  var items=[];
+  rows.forEach(function(tr){{
+    var inp=tr.querySelector('[data-sug-input]');
+    if(inp&&inp.value.trim())items.push({{keyword:tr.dataset.keyword,synonyms:inp.value.trim()}});
+  }});
+  if(!items.length)return;
+  var r=await fetch('/admin/synonyms/apply-all',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{items:items}})}});
+  var d=await r.json();
+  if(d.ok){{showToast(d.count+'건 일괄 적용 완료','success');refreshCurrentTable();
+    rows.forEach(function(tr){{var b=tr.querySelector('button');if(b){{b.textContent='완료';b.disabled=true;b.style.background='#999';}}}});
+  }}
+}}
+async function saveSynonym(btn){{
+  var tr=btn.closest('tr');var kw=tr.dataset.kw;
+  var syn=tr.querySelector('[data-syn-input]').value.trim();
+  if(!syn)return;
+  var r=await fetch('/admin/synonyms/save',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw,synonyms:syn}})}});
+  var d=await r.json();
+  if(d.ok)showToast(kw+' 저장 완료','success');
+}}
+async function deleteSynonym(btn){{
+  var tr=btn.closest('tr');var kw=tr.dataset.kw;
+  if(!confirm(kw+' 동의어를 삭제할까요?'))return;
+  var r=await fetch('/admin/synonyms/delete',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw}})}});
+  var d=await r.json();
+  if(d.ok){{tr.remove();showToast(kw+' 삭제 완료','success');}}
+}}
+async function addSynonym(){{
+  var kw=document.getElementById('synNewKw').value.trim();
+  var syn=document.getElementById('synNewVal').value.trim();
+  if(!kw||!syn){{showToast('키워드와 동의어를 입력해주세요','error');return;}}
+  var r=await fetch('/admin/synonyms/save',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{keyword:kw,synonyms:syn}})}});
+  var d=await r.json();
+  if(d.ok){{showToast(kw+' 추가 완료','success');document.getElementById('synNewKw').value='';document.getElementById('synNewVal').value='';refreshCurrentTable();}}
+}}
+async function refreshCurrentTable(){{
+  var r=await fetch('/admin/synonyms');var list=await r.json();
+  var tb=document.getElementById('synCurrentBody');tb.innerHTML='';
+  if(!list.length){{tb.innerHTML='<tr><td colspan="3" style="padding:12px;color:#888;text-align:center">등록된 동의어가 없습니다.</td></tr>';return;}}
+  list.forEach(function(item){{
+    var tr=document.createElement('tr');tr.dataset.kw=item.keyword;
+    tr.innerHTML='<td style="padding:6px 8px;font-weight:bold">'+item.keyword+'</td>'
+      +'<td style="padding:6px 8px"><input type="text" value="'+item.synonyms+'" style="width:100%;padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:13px" data-syn-input></td>'
+      +'<td style="padding:6px 8px;white-space:nowrap"><button class="edt" style="padding:4px 10px;font-size:12px" onclick="saveSynonym(this)">저장</button> <button class="del" style="padding:4px 10px;font-size:12px" onclick="deleteSynonym(this)">삭제</button></td>';
+    tb.appendChild(tr);
+  }});
+}}
 (function(){{
   var all=document.getElementById('crawlAll');
   var chks=document.querySelectorAll('.crawl-chk');
@@ -2208,9 +2505,8 @@ async def admin_faq_crawl_toggle():
     return redirect_with_msg("/admin/faq#crawl", "크롤링 FAQ 상태 변경 완료")
 
 
-@app.post("/admin/faq/crawl-run")
-async def admin_faq_crawl_run():
-    """lomad.co.kr을 크롤링해서 FAQ를 갱신한다."""
+def _do_crawl_inner(trigger: str = "manual") -> str:
+    """[내부] 크롤링 실제 로직. _run_crawl_job()을 통해 호출."""
     import urllib.request
     from datetime import datetime as _dt
 
@@ -2906,10 +3202,115 @@ async def admin_faq_crawl_run():
     # 크롤링 후 자동 임베딩 + 인덱스 리로드
     enc_cnt, enc_sec = encode_missing()
     reload_index()
+    rag_cnt = len(INDEX["ids"])
     if enc_cnt > 0:
         print(f"[크롤링 임베딩] {enc_cnt}건 · {enc_sec:.1f}초")
 
-    return redirect_with_msg("/admin/faq#crawl", "크롤링 완료")
+    # 크롤링 로그 기록
+    try:
+        _log_con = db()
+        _log_con.execute(
+            "INSERT INTO crawl_logs (run_at, trigger, faq_cnt, embed_cnt, rag_cnt, elapsed_sec, status) "
+            "VALUES (datetime('now','localtime'), ?, ?, ?, ?, ?, 'success')",
+            (trigger, len(crawl_faqs), enc_cnt, rag_cnt, round(elapsed + enc_sec, 1))
+        )
+        _log_con.commit()
+        _log_con.close()
+    except Exception:
+        pass
+
+    return f"총 {len(crawl_faqs)}건, {elapsed:.0f}초"
+
+
+def _run_crawl_job(trigger: str = "manual") -> str:
+    """실제 크롤링 + 임베딩 + 인덱스 리로드. 결과 요약 반환."""
+    global _CRAWL_IN_PROGRESS
+    _CRAWL_IN_PROGRESS = True
+    try:
+        return _do_crawl_inner(trigger=trigger)
+    finally:
+        _CRAWL_IN_PROGRESS = False
+
+
+@app.post("/admin/faq/crawl-run")
+async def admin_faq_crawl_run():
+    if _CRAWL_IN_PROGRESS:
+        return redirect_with_msg("/admin/faq#crawl", "크롤링이 이미 진행 중입니다", "error")
+    try:
+        msg = await asyncio.to_thread(_run_crawl_job)
+    except Exception as e:
+        try:
+            _ec = db()
+            _ec.execute(
+                "INSERT INTO crawl_logs (run_at, trigger, status, error_msg) "
+                "VALUES (datetime('now','localtime'), 'manual', 'error', ?)",
+                (str(e)[:500],)
+            )
+            _ec.commit()
+            _ec.close()
+        except Exception:
+            pass
+        return redirect_with_msg("/admin/faq#crawl", f"크롤링 오류: {e}", "error")
+    return redirect_with_msg("/admin/faq#crawl", f"크롤링 완료 — {msg}")
+
+
+def _get_auto_crawl_start_hour() -> int:
+    """봇 운영 시작 시각에서 offset을 뺀 자동 크롤링 첫 실행 시각(0~23) 반환."""
+    night_start = int(get_setting("ct_night_start") or str(CT_NIGHT_START))
+    offset = int(get_setting("auto_crawl_offset_hours") or "1")
+    return (night_start - offset) % 24
+
+
+def _auto_crawl_loop():
+    """백그라운드 스레드: 매 60초마다 자동 크롤링 조건을 확인하고 실행."""
+    global _AUTO_CRAWL_LAST_TS
+    while True:
+        time.sleep(60)
+        try:
+            if get_setting("auto_crawl_enabled") != "1":
+                continue
+            if _CRAWL_IN_PROGRESS:
+                continue
+            now_kst = datetime.datetime.now(tz=_CT_KST)
+            now_ts  = time.time()
+            start_h = _get_auto_crawl_start_hour()
+            interval_h = int(get_setting("auto_crawl_interval_hours") or "0")
+
+            start_dt = now_kst.replace(hour=start_h, minute=0, second=0, microsecond=0)
+            start_ts = start_dt.timestamp()
+
+            should_run = False
+            if now_ts < start_ts:
+                pass  # 오늘 첫 실행 시각 전
+            elif _AUTO_CRAWL_LAST_TS < start_ts:
+                should_run = True  # 오늘 첫 실행 아직 안 됨
+            elif interval_h > 0 and (now_ts - _AUTO_CRAWL_LAST_TS) / 3600 >= interval_h:
+                should_run = True  # 반복 간격 경과
+
+            if should_run:
+                label = now_kst.strftime("%Y-%m-%d %H:%M")
+                print(f"[자동크롤링] {label} 시작")
+                try:
+                    msg = _run_crawl_job(trigger="auto")
+                    _AUTO_CRAWL_LAST_TS = time.time()
+                    set_setting("auto_crawl_last_result", f"{label} 완료 — {msg}")
+                    print(f"[자동크롤링] 완료: {msg}")
+                except Exception as e:
+                    set_setting("auto_crawl_last_result", f"{label} 실패: {e}")
+                    print(f"[자동크롤링] 오류: {e}")
+                    try:
+                        _ae = db()
+                        _ae.execute(
+                            "INSERT INTO crawl_logs (run_at, trigger, status, error_msg) "
+                            "VALUES (datetime('now','localtime'), 'auto', 'error', ?)",
+                            (str(e)[:500],)
+                        )
+                        _ae.commit()
+                        _ae.close()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
 
 @app.get("/admin/faq/csv")
@@ -3338,88 +3739,9 @@ async def admin_faq_embed_selected(request: Request):
 
 
 # ── 관리자 페이지: 시스템 프롬프트 편집 ──────────────────────────
-@app.get("/admin/prompt", response_class=HTMLResponse)
-async def admin_prompt():
-    prompt = load_system_prompt()
-    rag_prompt = load_rag_prompt()
-    active_model = get_active_model()
-    faq_text = load_faq_text()
-
-    # 토큰 수 추정 (한국어 기준 대략 1토큰 ≈ 1.5자)
-    prompt_chars = len(prompt)
-    faq_chars = len(faq_text)
-    total_chars = prompt_chars + faq_chars
-    est_input_tokens = int(total_chars / 1.5)  # 시스템 프롬프트 토큰 추정
-    est_output_tokens = 150  # 답변 평균 추정
-
-    # 모델별 비용 카드 생성
-    model_options = ""
-    cost_cards = ""
-    for label, mid, pin, pout, desc in MODEL_CATALOG:
-        selected = "selected" if mid == active_model else ""
-        model_options += f'<option value="{mid}" {selected}>{label}</option>\n'
-        est_cost_per_msg = est_input_tokens / 1_000_000 * pin + est_output_tokens / 1_000_000 * pout
-        est_cost_100 = est_cost_per_msg * 100
-        est_krw_100 = est_cost_100 * get_usd_to_krw()
-        is_active = "border:2px solid #1f3a5f;background:#eef3f8" if mid == active_model else "background:#f4f6f8"
-        active_badge = '<span style="color:#1f3a5f;font-weight:bold;font-size:11px">현재 사용 중</span><br>' if mid == active_model else ""
-        cost_cards += f"""<div style="flex:1;min-width:200px;border-radius:8px;padding:14px;{is_active}">
-         {active_badge}
-         <div style="font-weight:bold;font-size:14px;color:#1f3a5f">{label}</div>
-         <div style="font-size:12px;color:#666;margin:4px 0">{desc}</div>
-         <table style="font-size:12px;margin:8px 0;border:none;width:100%">
-          <tr><td style="border:none;padding:2px 4px">입력 단가</td><td style="border:none;padding:2px 4px;text-align:right">${pin}/1M</td></tr>
-          <tr><td style="border:none;padding:2px 4px">출력 단가</td><td style="border:none;padding:2px 4px;text-align:right">${pout}/1M</td></tr>
-          <tr style="border-top:1px solid #ddd"><td style="border:none;padding:4px 4px 2px;font-weight:bold">1건당 예상</td>
-           <td style="border:none;padding:4px 4px 2px;text-align:right;font-weight:bold">${est_cost_per_msg:.4f}</td></tr>
-          <tr><td style="border:none;padding:2px 4px;font-weight:bold">100건 예상</td>
-           <td style="border:none;padding:2px 4px;text-align:right;font-weight:bold">${est_cost_100:.2f} (\\u2248 \\u20a9{est_krw_100:,.0f})</td></tr>
-         </table>
-        </div>"""
-
-    return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
-<title>시스템 프롬프트 관리 — 로마드(LOMAD)</title>
-<style>
- body{{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 16px;color:#222}}
- h2,h3{{color:#1f3a5f}} a{{color:#2456a6;text-decoration:none}}
- textarea{{width:100%;padding:10px;border:1px solid #bbb;border-radius:6px;font-size:13px;
-   font-family:monospace;box-sizing:border-box;line-height:1.6}}
- .save{{background:#1f3a5f;color:#fff;border:none;border-radius:6px;padding:10px 24px;
-   cursor:pointer;font-size:14px;margin-top:8px}}
- .info{{font-size:12px;color:#888;margin:8px 0}}
- select{{padding:8px 12px;border:1px solid #bbb;border-radius:6px;font-size:14px}}
-</style></head><body>
-<h2>시스템 프롬프트 관리</h2>
-<p>수정 후 저장하면 <b>서버 재시작 없이 바로</b> 다음 상담부터 적용됩니다.</p>
-
-<h3>모델 선택</h3>
-<form method="post" action="/admin/prompt/model" style="margin-bottom:16px">
- <select name="model">{model_options}</select>
- <button class="save" style="margin-left:8px">모델 변경</button>
-</form>
-
-<h3>모델별 예상 비용</h3>
-<p class="info">시스템 프롬프트 약 {prompt_chars:,}자 + FAQ {faq_chars:,}자 = 합계 약 {total_chars:,}자 (추정 입력 {est_input_tokens:,}토큰/건, 출력 약 {est_output_tokens}토큰/건 가정)</p>
-<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px">
-{cost_cards}
-</div>
-
-<h3>FULL 모드 프롬프트</h3>
-<p class="info">FULL 모드에서 사용. {{{{FAQ}}}} 자리에 FAQ 테이블 전체가 자동 삽입됩니다. 이 플레이스홀더를 삭제하지 마세요.</p>
-<form method="post" action="/admin/prompt/save">
- <textarea name="prompt" rows="28">{_html.escape(prompt)}</textarea>
- <br><button class="save">FULL 프롬프트 저장</button>
-</form>
-
-<h3>RAG 모드 프롬프트</h3>
-<p class="info">RAG 모드에서 사용. 이 프롬프트 + 검색된 관련 FAQ(상위 5건)만 LLM에 전달됩니다. {{{{FAQ}}}} 플레이스홀더는 사용하지 않습니다.</p>
-<form method="post" action="/admin/prompt/rag-save">
- <textarea name="rag_prompt" rows="28">{_html.escape(rag_prompt)}</textarea>
- <br><button class="save">RAG 프롬프트 저장</button>
-</form>
-<p style="margin-top:24px"><a href="/admin">&larr; 상담 대시보드</a> &nbsp;·&nbsp;
-<a href="/admin/faq">FAQ 관리</a> &nbsp;·&nbsp; <a href="/">채팅 테스트</a></p>
-{toast_html()}</body></html>"""
+@app.get("/admin/prompt")
+async def old_admin_prompt():
+    return RedirectResponse("/admin/settings?tab=prompt", status_code=301)
 
 
 @app.post("/admin/prompt/model")
@@ -3435,12 +3757,12 @@ async def admin_prompt_model(model: str = Form(...)):
         )
         con.commit()
         con.close()
-    return redirect_with_msg("/admin/prompt", "모델 변경 완료")
+    return redirect_with_msg("/admin/settings?tab=chatbot", "모델 변경 완료")
 
 
-# ── RAG 설정 페이지 ───────────────────────────────────────────────
-@app.get("/admin/rag-settings", response_class=HTMLResponse)
-async def admin_rag_settings():
+# ── 챗봇 설정 통합 페이지 ─────────────────────────────────────────
+@app.get("/admin/settings", response_class=HTMLResponse)
+async def admin_settings(tab: str = Query("chatbot")):
     mode = get_setting("retrieval_mode", "rag")
     instant = get_setting("instant_cache_enabled", "1")
     history_turns = get_setting("history_turns", str(HISTORY_TURNS_DEFAULT))
@@ -3452,6 +3774,11 @@ async def admin_rag_settings():
     cost_limit_th = get_setting("cost_limit_threshold", str(RAG_THRESHOLD))
     ct_night_start_val = get_setting("ct_night_start", str(CT_NIGHT_START))
     ct_night_end_val   = get_setting("ct_night_end",   str(CT_NIGHT_END))
+    auto_crawl_enabled = get_setting("auto_crawl_enabled", "0") == "1"
+    auto_crawl_offset  = int(get_setting("auto_crawl_offset_hours", "1") or "1")
+    auto_crawl_interval = int(get_setting("auto_crawl_interval_hours", "0") or "0")
+    auto_crawl_last    = get_setting("auto_crawl_last_result", "")
+    auto_crawl_start_h = _get_auto_crawl_start_hour()
     idx_count = len(INDEX["ids"])
     con = db()
     total_faq = con.execute("SELECT COUNT(*) FROM faq WHERE active=1").fetchone()[0]
@@ -3459,9 +3786,349 @@ async def admin_rag_settings():
         no_emb = con.execute("SELECT COUNT(*) FROM faq WHERE active=1 AND embedding IS NULL").fetchone()[0]
     except sqlite3.OperationalError:
         no_emb = total_faq
+    try:
+        crawl_log_rows = con.execute(
+            "SELECT run_at, trigger, faq_cnt, embed_cnt, rag_cnt, elapsed_sec, status "
+            "FROM crawl_logs ORDER BY id DESC LIMIT 3"
+        ).fetchall()
+    except Exception:
+        crawl_log_rows = []
     con.close()
     rebuild_result = get_setting("_rebuild_result", "")
+    # 프롬프트 탭 데이터
+    prompt = load_system_prompt()
+    rag_prompt = load_rag_prompt()
+    active_model = get_active_model()
+    faq_text = load_faq_text()
+    prompt_chars = len(prompt)
+    faq_chars = len(faq_text)
+    total_chars = prompt_chars + faq_chars
+    est_input_tokens = int(total_chars / 1.5)
+    est_output_tokens = 150
+    model_options = ""
+    cost_cards = ""
+    for label, mid, pin, pout, desc in MODEL_CATALOG:
+        selected = "selected" if mid == active_model else ""
+        model_options += f'<option value="{mid}" {selected}>{label}</option>\n'
+        est_cost_per_msg = est_input_tokens / 1_000_000 * pin + est_output_tokens / 1_000_000 * pout
+        est_cost_100 = est_cost_per_msg * 100
+        est_krw_100 = est_cost_100 * get_usd_to_krw()
+        is_active = "border:2px solid #1f3a5f;background:#eef3f8" if mid == active_model else "background:#f4f6f8"
+        active_badge = '<span style="color:#1f3a5f;font-weight:bold;font-size:11px">현재 사용 중</span><br>' if mid == active_model else ""
+        cost_cards += f"""<div style="flex:1;min-width:200px;border-radius:8px;padding:14px;{is_active}">
+ {active_badge}
+ <div style="font-weight:bold;font-size:14px;color:#1f3a5f">{label}</div>
+ <div style="font-size:12px;color:#666;margin:4px 0">{desc}</div>
+ <table style="font-size:12px;margin:8px 0;border:none;width:100%">
+  <tr><td style="border:none;padding:2px 4px">입력 단가</td><td style="border:none;padding:2px 4px;text-align:right">${pin}/1M</td></tr>
+  <tr><td style="border:none;padding:2px 4px">출력 단가</td><td style="border:none;padding:2px 4px;text-align:right">${pout}/1M</td></tr>
+  <tr style="border-top:1px solid #ddd"><td style="border:none;padding:4px 4px 2px;font-weight:bold">1건당 예상</td>
+   <td style="border:none;padding:4px 4px 2px;text-align:right;font-weight:bold">${est_cost_per_msg:.4f}</td></tr>
+  <tr><td style="border:none;padding:2px 4px;font-weight:bold">100건 예상</td>
+   <td style="border:none;padding:2px 4px;text-align:right;font-weight:bold">${est_cost_100:.2f} (\\u2248 \\u20a9{est_krw_100:,.0f})</td></tr>
+ </table>
+</div>"""
+    # 크롤링 최근 로그 요약 HTML
+    crawl_log_preview = ""
+    for _row in crawl_log_rows:
+        _rat, _trg, _fc, _ec, _rc, _el, _st = _row
+        _trg_label = "수동" if _trg == "manual" else "자동"
+        _st_html = '<span style="color:#27ae60">완료</span>' if _st == "success" else '<span style="color:#c0392b">실패</span>'
+        crawl_log_preview += (
+            f'<tr><td style="padding:2px 6px">{(_rat or "")[:16]}</td>'
+            f'<td style="padding:2px 6px">{_trg_label}</td>'
+            f'<td style="padding:2px 6px;text-align:right">{_fc or "-"}</td>'
+            f'<td style="padding:2px 6px;text-align:right">{_ec or "-"}</td>'
+            f'<td style="padding:2px 6px;text-align:right">{_rc or "-"}</td>'
+            f'<td style="padding:2px 6px;text-align:right">{f"{_el:.1f}초" if _el else "-"}</td>'
+            f'<td style="padding:2px 6px">{_st_html}</td></tr>'
+        )
+    if not crawl_log_preview:
+        crawl_log_preview = '<tr><td colspan="7" style="padding:6px;color:#aaa;text-align:center">실행 이력 없음</td></tr>'
+    # API 키 표시
+    api_key_display = ""
+    if get_api_key():
+        k = get_api_key()
+        masked = k[:10] + "****" + k[-4:] if len(k) > 14 else "****"
+        api_key_display = f"<div class='card'><p>현재 키: <b>{masked}</b></p></div>"
+    else:
+        api_key_display = "<div class='card'><p style='color:#c0392b'>저장된 API 키 없음 — .env 또는 아래에서 입력</p></div>"
+
     return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>챗봇 설정 — 로마드(LOMAD)</title>
+<style>
+ body{{font-family:sans-serif;max-width:800px;margin:24px auto;padding:0 16px;color:#222}}
+ h2,h3,h4{{color:#1f3a5f}} a{{color:#2456a6;text-decoration:none}}
+ .btn{{background:#1f3a5f;color:#fff;border:none;border-radius:6px;padding:10px 20px;cursor:pointer;font-size:14px;margin-right:8px}}
+ .btn-danger{{background:#c0392b}} .btn:disabled{{background:#999}}
+ .card{{background:#f4f6f8;border-radius:8px;padding:14px 18px;margin:8px 0}}
+ select{{padding:8px 12px;border:1px solid #bbb;border-radius:6px;font-size:14px}}
+ .info{{font-size:12px;color:#888}}
+ input[type=text],input[type=password],input[type=number],textarea{{padding:8px;border:1px solid #bbb;border-radius:6px;font-size:13px;box-sizing:border-box}}
+ textarea{{width:100%;font-family:monospace;line-height:1.6}}
+ .tab-bar{{display:flex;gap:0;border-bottom:2px solid #1f3a5f;margin:16px 0 0}}
+ .tab-btn{{padding:10px 20px;border:1px solid #dde3e9;border-bottom:none;border-radius:8px 8px 0 0;
+   background:#f0f2f5;color:#555;cursor:pointer;font-size:14px;font-weight:bold;margin-right:2px}}
+ .tab-btn.active{{background:#1f3a5f;color:#fff;border-color:#1f3a5f}}
+ .tab-btn:hover:not(.active){{background:#dde3e9}}
+ .tab-content{{display:none;padding:16px 0}}
+ .tab-content.active{{display:block}}
+ .section-title{{font-size:13px;font-weight:bold;color:#1f3a5f;border-bottom:2px solid #1f3a5f;padding-bottom:4px;margin:24px 0 12px}}
+</style></head><body>
+<h2>챗봇 설정</h2>
+{_admin_nav('settings')}
+
+<div class="tab-bar">
+ <div class="tab-btn{' active' if tab=='chatbot' else ''}" onclick="switchTab('chatbot')">챗봇 설정</div>
+ <div class="tab-btn{' active' if tab=='crawl' else ''}" onclick="switchTab('crawl')">크롤링</div>
+ <div class="tab-btn{' active' if tab=='prompt' else ''}" onclick="switchTab('prompt')">프롬프트</div>
+ <div class="tab-btn{' active' if tab=='api' else ''}" onclick="switchTab('api')">API·보안</div>
+</div>
+
+<!-- 탭 1: 챗봇 설정 -->
+<div id="tab-chatbot" class="tab-content{' active' if tab=='chatbot' else ''}">
+
+<div class="section-title">검색 모드</div>
+<form method="post" action="/admin/rag-settings/save" style="margin:12px 0">
+ <select name="retrieval_mode">
+  <option value="rag" {'selected' if mode=='rag' else ''}>RAG (임베딩 검색, 비용 절감)</option>
+  <option value="full" {'selected' if mode=='full' else ''}>FULL (전체 FAQ 주입, 기존 방식)</option>
+ </select>
+ <label style="margin-left:16px"><input type="checkbox" name="instant_cache" value="1"
+  {'checked' if instant=='1' else ''}> 즉답 캐시 (score ≥ {instant_th})</label>
+ <label style="margin-left:16px">대화 기억 턴 수: <input type="number" name="history_turns" value="{history_turns}" min="2" max="30" style="width:60px"></label>
+ <button class="btn" style="margin-left:12px">저장</button>
+</form>
+<p class="info">RAG: 관련 FAQ 3~5건만 LLM에 전달 (비용 ↓ 정확도 ↑) / FULL: 전체 FAQ를 프롬프트에 주입 (기존 방식, 비교 테스트용)</p>
+
+<div class="section-title">일일 비용 한도</div>
+<form method="post" action="/admin/rag-settings/save-cost-limit" style="margin:12px 0">
+ <label>일일 한도 (원화):
+  <input type="number" name="daily_cost_limit_krw" value="{cost_limit}"
+         min="0" step="1" style="width:120px">
+ </label>
+ <span class="info" style="margin-left:8px">0 = 무제한 (비활성)</span>
+ <label style="margin-left:16px">쿨다운:
+  <select name="cost_limit_cooldown_hours">
+   {''.join(f'<option value="{h}" {"selected" if str(h)==cooldown_hours else ""}>{h}시간</option>' for h in range(1, 25))}
+  </select>
+ </label>
+ <button class="btn" style="margin-left:12px">저장</button>
+</form>
+<p class="info">사용자별 LLM 비용 한도. 초과 시 FAQ 즉답 또는 안내 메시지로 대체. 쿨다운 시간 후 자동 해제.</p>
+
+<div class="section-title">채널톡 봇 운영 시간</div>
+<form method="post" action="/admin/rag-settings/save-channeltalk" style="margin:12px 0">
+ <div class="card">
+  <label><b>응답 시작 시각</b>
+   <input type="number" name="ct_night_start" value="{ct_night_start_val}"
+          min="0" max="23" step="1" style="width:60px;margin-left:8px"> 시
+  </label>
+  <span class="info" style="margin-left:20px">~</span>
+  <label style="margin-left:20px"><b>응답 종료 시각</b>
+   <input type="number" name="ct_night_end" value="{ct_night_end_val}"
+          min="0" max="24" step="1" style="width:60px;margin-left:8px"> 시
+  </label>
+  <button class="btn" style="margin-left:16px">저장</button>
+  <p class="info" style="margin-top:8px">봇이 자동 응답하는 시간대. 예) 시작 18 · 종료 9 → 18시~익일 09시 응답.
+  시작=0, 종료=24 로 설정하면 24시간 응답.</p>
+ </div>
+</form>
+
+<div class="section-title">모델 선택</div>
+<form method="post" action="/admin/prompt/model" style="margin-bottom:12px">
+ <select name="model">{model_options}</select>
+ <button class="btn" style="margin-left:8px">모델 변경</button>
+</form>
+<p class="info">시스템 프롬프트 약 {prompt_chars:,}자 + FAQ {faq_chars:,}자 = 합계 약 {total_chars:,}자 (추정 입력 {est_input_tokens:,}토큰/건, 출력 약 {est_output_tokens}토큰/건 가정)</p>
+<div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px">{cost_cards}</div>
+
+<div class="section-title">검색 임계값</div>
+<form method="post" action="/admin/rag-settings/save-thresholds" style="margin:12px 0">
+ <div class="card" style="margin-bottom:12px">
+  <label><b>즉답 캐시 임계값</b>
+   <input type="number" name="instant_threshold" value="{instant_th}"
+          min="0.80" max="0.99" step="0.01" style="width:80px;margin-left:8px">
+  </label>
+  <p class="info">이 점수 이상이면 LLM 없이 FAQ 원문을 즉시 반환합니다. 권장: 0.90~0.99.</p>
+ </div>
+ <div class="card" style="margin-bottom:12px">
+  <label><b>지식 주입 임계값</b>
+   <input type="number" name="rag_threshold" value="{rag_th}"
+          min="0.30" max="0.90" step="0.05" style="width:80px;margin-left:8px">
+  </label>
+  <p class="info">이 점수 이상인 FAQ를 LLM 프롬프트에 참고 지식으로 주입합니다. 권장: 0.45~0.70.</p>
+ </div>
+ <div class="card" style="margin-bottom:12px">
+  <label><b>검색 결과 최대 건수</b>
+   <input type="number" name="rag_top_k" value="{rag_top_k_val}"
+          min="1" max="20" step="1" style="width:80px;margin-left:8px">
+  </label>
+  <p class="info">LLM에 전달할 최대 FAQ 수. 권장: 3~7.</p>
+ </div>
+ <div class="card" style="margin-bottom:12px">
+  <label><b>비용 한도 초과 시 즉답 임계값</b>
+   <input type="number" name="cost_limit_threshold" value="{cost_limit_th}"
+          min="0.30" max="0.90" step="0.05" style="width:80px;margin-left:8px">
+  </label>
+  <p class="info">일일 비용 한도 초과 시, 이 점수 이상이면 FAQ로 즉답합니다. 권장: 0.50~0.70.</p>
+ </div>
+ <button class="btn">임계값 저장</button>
+</form>
+
+<div class="section-title">인덱스 상태</div>
+<div class="card">
+ <p>인메모리 인덱스: <b>{idx_count}건</b></p>
+ <p>Active FAQ: {total_faq}건 (임베딩 완료: {total_faq - no_emb}건, 미완료: {no_emb}건)</p>
+ <p>임계값: 즉답 ≥ {instant_th} / 지식 주입 ≥ {rag_th} / Top-K: {rag_top_k_val}</p>
+</div>
+<form method="post" action="/admin/rebuild-index" style="margin:8px 0"
+ onsubmit="this.querySelector('button').textContent='재임베딩 처리 중...';this.querySelector('button').disabled=true;return true;">
+ <button class="btn btn-danger">FAQ 전체 재임베딩 ({total_faq}건)</button>
+</form>
+<form method="post" action="/admin/sync-embeddings" style="margin:8px 0"
+ onsubmit="this.querySelector('button').textContent='동기화 중...';this.querySelector('button').disabled=true;return true;">
+ <button class="btn" style="background:{'#27ae60' if no_emb > 0 else '#999'}" {'disabled' if no_emb == 0 else ''}>
+ 임베딩 동기화 ({no_emb}건 미완료)</button>
+</form>
+{f'<p style="color:#27ae60;font-weight:bold;margin:8px 0">{rebuild_result}</p>' if rebuild_result else ''}
+</div>
+
+<!-- 탭 2: 크롤링 -->
+<div id="tab-crawl" class="tab-content{' active' if tab=='crawl' else ''}">
+
+<div class="section-title">자동 크롤링 스케줄</div>
+<form method="post" action="/admin/settings/save-auto-crawl" style="margin:12px 0">
+ <div class="card">
+  <label><b>자동 크롤링</b>
+   <select name="auto_crawl_enabled" style="margin-left:8px">
+    <option value="1" {"selected" if auto_crawl_enabled else ""}>ON</option>
+    <option value="0" {"" if auto_crawl_enabled else "selected"}>OFF</option>
+   </select>
+  </label>
+  <label style="margin-left:24px"><b>운영 시작</b>
+   <input type="number" name="auto_crawl_offset_hours" value="{auto_crawl_offset}"
+          min="1" max="12" step="1" style="width:50px;margin:0 4px">시간 전 실행
+  </label>
+  <label style="margin-left:24px"><b>반복 간격</b>
+   <input type="number" name="auto_crawl_interval_hours" value="{auto_crawl_interval}"
+          min="0" max="24" step="1" style="width:50px;margin:0 4px">시간 (0=1회만)
+  </label>
+  <button class="btn" style="margin-left:16px">저장</button>
+  <p class="info" style="margin-top:8px">
+   예정: 매일 {auto_crawl_start_h:02d}:00 KST 첫 실행
+   {f"→ {auto_crawl_interval}시간마다 반복" if auto_crawl_interval > 0 else "(반복 없음)"}
+  </p>
+  <p class="info">마지막 자동 실행: {auto_crawl_last or "없음"}</p>
+ </div>
+</form>
+
+<div class="section-title">수동 크롤링</div>
+<form method="post" action="/admin/faq/crawl-run" style="margin:12px 0"
+ onsubmit="this.querySelector('button').textContent='크롤링 중...';this.querySelector('button').disabled=true;return true;">
+ <button class="btn">lomad.co.kr 크롤링 실행</button>
+</form>
+
+<div class="section-title">최근 크롤링 로그 (최근 3건)</div>
+<div style="overflow-x:auto">
+<table style="font-size:12px;border-collapse:collapse;width:100%">
+<tr style="background:#f5f5f5">
+ <th style="padding:4px 6px;text-align:left">시각</th>
+ <th style="padding:4px 6px;text-align:left">방식</th>
+ <th style="padding:4px 6px;text-align:right">FAQ</th>
+ <th style="padding:4px 6px;text-align:right">임베딩</th>
+ <th style="padding:4px 6px;text-align:right">RAG</th>
+ <th style="padding:4px 6px;text-align:right">소요</th>
+ <th style="padding:4px 6px;text-align:left">상태</th>
+</tr>
+{crawl_log_preview}
+</table>
+</div>
+<p style="margin-top:8px"><a href="/admin/crawl-logs">전체 로그 보기 &rarr;</a></p>
+</div>
+
+<!-- 탭 3: 프롬프트 -->
+<div id="tab-prompt" class="tab-content{' active' if tab=='prompt' else ''}">
+
+<p class="info">수정 후 저장하면 <b>서버 재시작 없이 바로</b> 다음 상담부터 적용됩니다.</p>
+
+<div class="section-title">FULL 모드 프롬프트</div>
+<p class="info">FULL 모드에서 사용. {{{{FAQ}}}} 자리에 FAQ 테이블 전체가 자동 삽입됩니다. 이 플레이스홀더를 삭제하지 마세요.</p>
+<form method="post" action="/admin/prompt/save">
+ <textarea name="prompt" rows="20">{_html.escape(prompt)}</textarea>
+ <br><button class="btn" style="margin-top:8px">FULL 프롬프트 저장</button>
+</form>
+
+<div class="section-title">RAG 모드 프롬프트</div>
+<p class="info">RAG 모드에서 사용. 이 프롬프트 + 검색된 관련 FAQ(상위 5건)만 LLM에 전달됩니다. {{{{FAQ}}}} 플레이스홀더는 사용하지 않습니다.</p>
+<form method="post" action="/admin/prompt/rag-save">
+ <textarea name="rag_prompt" rows="20">{_html.escape(rag_prompt)}</textarea>
+ <br><button class="btn" style="margin-top:8px">RAG 프롬프트 저장</button>
+</form>
+</div>
+
+<!-- 탭 4: API·보안 -->
+<div id="tab-api" class="tab-content{' active' if tab=='api' else ''}">
+
+<div class="section-title">API 키 관리</div>
+{api_key_display}
+<form method="post" action="/admin/settings/save-apikey" style="margin:12px 0">
+ <label>새 API 키:
+  <input type="password" name="anthropic_api_key" id="apikey_input" placeholder="sk-ant-..."
+         style="width:340px;margin-left:8px">
+ </label>
+ <button type="button" onclick="var i=document.getElementById('apikey_input');i.type=i.type==='password'?'text':'password';this.textContent=i.type==='password'?'보기':'숨기기'"
+         style="margin-left:6px;padding:8px 12px;border:1px solid #bbb;border-radius:6px;cursor:pointer;background:#f4f6f8;font-size:13px">보기</button>
+ <button class="btn" style="margin-left:8px">저장</button>
+</form>
+<p class="info">Anthropic API 키를 DB에 암호화 저장합니다. 저장 즉시 반영 (서버 재시작 불필요).<br>
+FERNET_KEY는 .env에 별도 보관 — 분실 시 DB의 키 복구 불가.</p>
+
+<div class="section-title">패스워드 변경</div>
+<div class="card">
+<form method="post" action="/admin/settings/save-password" style="display:flex;flex-direction:column;gap:10px;max-width:400px">
+ <label>현재 패스워드:
+  <input type="password" name="current_password" placeholder="현재 패스워드" style="width:100%;margin-top:4px">
+ </label>
+ <label>새 패스워드:
+  <input type="password" name="new_password" placeholder="새 패스워드 (8자 이상 권장)" style="width:100%;margin-top:4px">
+ </label>
+ <label>새 패스워드 확인:
+  <input type="password" name="new_password2" placeholder="새 패스워드 다시 입력" style="width:100%;margin-top:4px">
+ </label>
+ <button class="btn" style="width:fit-content">패스워드 변경</button>
+</form>
+<p class="info" style="margin-top:8px">초기값: .env의 WEB_PASSWORD. 변경 후 DB에 저장되며 서버 재시작 없이 즉시 반영됩니다.</p>
+</div>
+</div>
+
+<script>
+function switchTab(tab){{
+ document.querySelectorAll('.tab-btn').forEach(function(b,i){{
+  var tabs=['chatbot','crawl','prompt','api'];
+  b.classList.toggle('active', tabs[i]===tab);
+ }});
+ document.querySelectorAll('.tab-content').forEach(function(c){{ c.classList.remove('active'); }});
+ document.getElementById('tab-'+tab).classList.add('active');
+ history.replaceState(null,null,'?tab='+tab);
+}}
+// URL 파라미터로 탭 복원
+(function(){{
+ var params=new URLSearchParams(location.search);
+ var t=params.get('tab');
+ if(t&&['chatbot','crawl','prompt','api'].indexOf(t)>=0) switchTab(t);
+}})();
+</script>
+{toast_html()}</body></html>"""
+
+
+# ── 구 URL 리다이렉트 ─────────────────────────────────────────────
+@app.get("/admin/rag-settings")
+async def old_rag_settings():
+    return RedirectResponse("/admin/settings", status_code=301)
+
+
+_LEGACY_RAG_HTML_START = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <title>RAG 설정 — 로마드(LOMAD)</title>
 <style>
  body{{font-family:sans-serif;max-width:700px;margin:24px auto;padding:0 16px;color:#222}}
@@ -3570,6 +4237,32 @@ async def admin_rag_settings():
  </div>
 </form>
 
+<h3>자동 크롤링 스케줄</h3>
+<form method="post" action="/admin/settings/save-auto-crawl" style="margin:12px 0">
+ <div class="card">
+  <label><b>자동 크롤링</b>
+   <select name="auto_crawl_enabled" style="margin-left:8px">
+    <option value="1" {"selected" if auto_crawl_enabled else ""}>ON</option>
+    <option value="0" {"" if auto_crawl_enabled else "selected"}>OFF</option>
+   </select>
+  </label>
+  <label style="margin-left:24px"><b>운영 시작</b>
+   <input type="number" name="auto_crawl_offset_hours" value="{auto_crawl_offset}"
+          min="1" max="12" step="1" style="width:50px;margin:0 4px">시간 전 실행
+  </label>
+  <label style="margin-left:24px"><b>반복 간격</b>
+   <input type="number" name="auto_crawl_interval_hours" value="{auto_crawl_interval}"
+          min="0" max="24" step="1" style="width:50px;margin:0 4px">시간 (0=1회만)
+  </label>
+  <button class="btn" style="margin-left:16px">저장</button>
+  <p class="info" style="margin-top:8px">
+   예정: 매일 {auto_crawl_start_h:02d}:00 KST 첫 실행
+   {f"→ {auto_crawl_interval}시간마다 반복" if auto_crawl_interval > 0 else "(반복 없음)"}
+  </p>
+  <p class="info">마지막 자동 실행: {auto_crawl_last or "없음"}</p>
+ </div>
+</form>
+
 <h3>FAQ 전체 재임베딩</h3>
 <p class="info">임베딩 모델 교체, CSV 대량 적재 후, 또는 embedding 불일치 시 사용합니다. active FAQ 전체를 다시 인코딩합니다.</p>
 <form method="post" action="/admin/rebuild-index"
@@ -3588,8 +4281,51 @@ async def admin_rag_settings():
 
 <p style="margin-top:16px"><a href="/admin/synonyms/manage">&rarr; 동의어 관리</a></p>
 
-<p style="margin-top:24px"><a href="/admin">&larr; 대시보드</a></p>
-{toast_html()}</body></html>"""
+<h3>API 키 관리</h3>
+{"<div class='card'><p>현재 키: <b>" + (lambda k: k[:10] + "****" + k[-4:] if len(k) > 14 else "****")(get_api_key()) + "</b></p></div>" if get_api_key() else "<div class='card'><p style='color:#c0392b'>저장된 API 키 없음 — .env 또는 아래에서 입력</p></div>"}
+<form method="post" action="/admin/settings/save-apikey" style="margin:12px 0">
+ <label>새 API 키:
+  <input type="password" name="anthropic_api_key" id="apikey_input" placeholder="sk-ant-..."
+         style="width:340px;padding:8px 10px;border:1px solid #bbb;border-radius:6px;font-size:14px;margin-left:8px">
+ </label>
+ <button type="button" onclick="var i=document.getElementById('apikey_input');i.type=i.type==='password'?'text':'password';this.textContent=i.type==='password'?'보기':'숨기기'"
+         style="margin-left:6px;padding:8px 12px;border:1px solid #bbb;border-radius:6px;cursor:pointer;background:#f4f6f8;font-size:13px">보기</button>
+ <button class="btn" style="margin-left:8px">저장</button>
+</form>
+"""  # _LEGACY_RAG_HTML_START end
+
+
+@app.post("/admin/settings/save-apikey")
+async def admin_save_apikey(request: Request):
+    form = await request.form()
+    new_key = (form.get("anthropic_api_key") or "").strip()
+    if not new_key:
+        return redirect_with_msg("/admin/settings?tab=api", "API 키를 입력해주세요", "error")
+    if not new_key.startswith("sk-ant-"):
+        return redirect_with_msg("/admin/settings?tab=api", "유효하지 않은 API 키 형식입니다", "error")
+    set_setting("anthropic_api_key_enc", encrypt_value(new_key))
+    global _client, _client_key_hash
+    _client = None
+    _client_key_hash = ""
+    return redirect_with_msg("/admin/settings?tab=api", "API 키가 저장되었습니다. 서버 재시작 없이 즉시 반영됩니다.")
+
+
+@app.post("/admin/settings/save-password")
+async def admin_save_password(request: Request):
+    form = await request.form()
+    current_pw = (form.get("current_password") or "").strip()
+    new_pw     = (form.get("new_password") or "").strip()
+    new_pw2    = (form.get("new_password2") or "").strip()
+    # 현재 패스워드 검증
+    stored_pw = get_setting("web_password") or WEB_PASSWORD
+    if current_pw != stored_pw:
+        return redirect_with_msg("/admin/settings?tab=api", "현재 패스워드가 올바르지 않습니다", "error")
+    if not new_pw:
+        return redirect_with_msg("/admin/settings?tab=api", "새 패스워드를 입력해주세요", "error")
+    if new_pw != new_pw2:
+        return redirect_with_msg("/admin/settings?tab=api", "새 패스워드가 일치하지 않습니다", "error")
+    set_setting("web_password", new_pw)
+    return redirect_with_msg("/admin/settings?tab=api", "패스워드가 변경되었습니다")
 
 
 @app.post("/admin/rag-settings/save")
@@ -3604,7 +4340,7 @@ async def admin_rag_settings_save(request: Request):
     set_setting("retrieval_mode", mode)
     set_setting("instant_cache_enabled", instant)
     set_setting("history_turns", str(history_turns))
-    return redirect_with_msg("/admin/rag-settings", "RAG 설정 저장 완료")
+    return redirect_with_msg("/admin/settings?tab=chatbot", "RAG 설정 저장 완료")
 
 
 @app.post("/admin/rag-settings/save-cost-limit")
@@ -3620,7 +4356,7 @@ async def admin_save_cost_limit(request: Request):
         cooldown_val = 1
     set_setting("daily_cost_limit_krw", str(limit_val))
     set_setting("cost_limit_cooldown_hours", str(cooldown_val))
-    return redirect_with_msg("/admin/rag-settings", "비용 한도 설정 저장 완료")
+    return redirect_with_msg("/admin/settings?tab=chatbot", "비용 한도 설정 저장 완료")
 
 
 @app.post("/admin/rag-settings/save-thresholds")
@@ -3656,7 +4392,7 @@ async def admin_save_thresholds(request: Request):
     set_setting("rag_top_k", str(top_k))
     set_setting("cost_limit_threshold", f"{cost_th:.2f}")
 
-    return redirect_with_msg("/admin/rag-settings", "임계값 설정 저장 완료")
+    return redirect_with_msg("/admin/settings?tab=chatbot", "임계값 설정 저장 완료")
 
 
 @app.post("/admin/rag-settings/save-channeltalk")
@@ -3672,7 +4408,30 @@ async def admin_save_channeltalk(request: Request):
         night_end = CT_NIGHT_END
     set_setting("ct_night_start", str(night_start))
     set_setting("ct_night_end", str(night_end))
-    return redirect_with_msg("/admin/rag-settings", "채널톡 운영 시간 저장 완료")
+    return redirect_with_msg("/admin/settings?tab=chatbot", "채널톡 운영 시간 저장 완료")
+
+
+@app.post("/admin/settings/save-auto-crawl")
+async def admin_save_auto_crawl(request: Request):
+    form = await request.form()
+    enabled  = "1" if form.get("auto_crawl_enabled") == "1" else "0"
+    try:
+        offset = max(1, min(12, int(form.get("auto_crawl_offset_hours") or 1)))
+    except (ValueError, TypeError):
+        offset = 1
+    try:
+        interval = max(0, min(24, int(form.get("auto_crawl_interval_hours") or 0)))
+    except (ValueError, TypeError):
+        interval = 0
+    set_setting("auto_crawl_enabled", enabled)
+    set_setting("auto_crawl_offset_hours", str(offset))
+    set_setting("auto_crawl_interval_hours", str(interval))
+    start_h = _get_auto_crawl_start_hour()
+    rep = f", {interval}시간마다 반복" if interval > 0 else ", 1회만"
+    return redirect_with_msg(
+        "/admin/settings?tab=crawl",
+        f"자동 크롤링 {'ON' if enabled == '1' else 'OFF'} — 매일 {start_h:02d}:00{rep}"
+    )
 
 
 @app.post("/admin/rebuild-index")
@@ -3684,7 +4443,7 @@ async def admin_rebuild_index():
     con.close()
 
     if not rows:
-        return redirect_with_msg("/admin/rag-settings", "재임베딩할 FAQ가 없습니다", "info")
+        return redirect_with_msg("/admin/settings?tab=chatbot", "재임베딩할 FAQ가 없습니다", "info")
 
     model = get_embed_model()
     texts = [f"passage: {q}" for _, q in rows]
@@ -3700,7 +4459,7 @@ async def admin_rebuild_index():
     elapsed = time.time() - t0
     print(f"[재임베딩] {len(rows)}건 완료 · {elapsed:.1f}초")
     set_setting("_rebuild_result", f"{len(rows)}건 재임베딩 완료 · {elapsed:.1f}초 · 인덱스 {len(INDEX['ids'])}건")
-    return redirect_with_msg("/admin/rag-settings", "재임베딩 완료")
+    return redirect_with_msg("/admin/settings?tab=chatbot", "재임베딩 완료")
 
 
 @app.post("/admin/sync-embeddings")
@@ -3709,27 +4468,17 @@ async def admin_sync_embeddings():
     enc_cnt, enc_sec = encode_missing()
     reload_index()
     set_setting("_rebuild_result", f"{enc_cnt}건 동기화 완료 · {enc_sec:.1f}초 · 인덱스 {len(INDEX['ids'])}건")
-    return redirect_with_msg("/admin/rag-settings", "임베딩 동기화 완료")
+    return redirect_with_msg("/admin/settings?tab=chatbot", "임베딩 동기화 완료")
 
 
 # ── 동의어 관리 페이지 ────────────────────────────────────────────
 
-@app.get("/admin/synonyms/manage", response_class=HTMLResponse)
-async def admin_synonyms_manage_page():
-    ensure_synonyms_table()
-    _sc = db()
-    syn_list = _sc.execute("SELECT keyword, synonyms, updated_at FROM synonyms ORDER BY keyword").fetchall()
-    _sc.close()
+@app.get("/admin/synonyms/manage")
+async def old_synonyms_manage():
+    return RedirectResponse("/admin/faq?tab=synonyms", status_code=301)
 
-    syn_rows_html = ''.join(
-        f'<tr data-kw="{kw}"><td style="padding:6px 8px;font-weight:bold">{kw}</td>'
-        f'<td style="padding:6px 8px"><input type="text" value="{syn}" style="width:100%;padding:4px 8px;border:1px solid #ccc;border-radius:4px;font-size:13px" data-syn-input></td>'
-        f'<td style="padding:6px 8px;white-space:nowrap"><button class="btn" style="padding:4px 10px;font-size:12px" onclick="saveSynonym(this)">저장</button> '
-        f'<button class="btn btn-danger" style="padding:4px 10px;font-size:12px" onclick="deleteSynonym(this)">삭제</button></td></tr>'
-        for kw, syn, _ in syn_list
-    ) if syn_list else '<tr><td colspan="3" style="padding:12px;color:#888;text-align:center">등록된 동의어가 없습니다. "동의어 빌드"를 실행해보세요.</td></tr>'
 
-    return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+_LEGACY_SYN_PAGE_HTML = """<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
 <title>동의어 관리 — 로마드(LOMAD)</title>
 <style>
  body{{font-family:sans-serif;max-width:800px;margin:24px auto;padding:0 16px;color:#222}}
@@ -3864,9 +4613,7 @@ async function refreshCurrentTable(){{
   }});
 }}
 </script>
-
-<p style="margin-top:24px"><a href="/admin">&larr; 대시보드</a> &nbsp;·&nbsp; <a href="/admin/rag-settings">RAG 설정</a></p>
-{toast_html()}</body></html>"""
+"""  # _LEGACY_SYN_PAGE_HTML end
 
 
 # ── 동의어 관리 API ──────────────────────────────────────────────
@@ -4111,6 +4858,94 @@ def _build_thread_chunks(lines, max_chars=6000):
     if current:
         chunks.append("\n".join(current))
     return chunks
+
+
+# ── 크롤링 로그 전용 페이지 ────────────────────────────────────────
+@app.get("/admin/crawl-logs", response_class=HTMLResponse)
+async def admin_crawl_logs(page: int = Query(1)):
+    per_page = 50
+    con = db()
+    try:
+        total = con.execute("SELECT COUNT(*) FROM crawl_logs").fetchone()[0]
+        rows = con.execute(
+            "SELECT run_at, trigger, faq_cnt, embed_cnt, rag_cnt, elapsed_sec, status, error_msg "
+            "FROM crawl_logs ORDER BY id DESC LIMIT ? OFFSET ?",
+            (per_page, (page - 1) * per_page)
+        ).fetchall()
+    except Exception:
+        total = 0
+        rows = []
+    con.close()
+
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    page = max(1, min(page, total_pages))
+
+    def _row_html(row):
+        rat, trg, fc, ec, rc, el, st, em = row
+        trg_badge = (
+            '<span style="background:#3498db;color:#fff;padding:1px 6px;border-radius:3px;font-size:11px">수동</span>'
+            if trg == "manual" else
+            '<span style="background:#95a5a6;color:#fff;padding:1px 6px;border-radius:3px;font-size:11px">자동</span>'
+        )
+        st_html = (
+            '<span style="color:#27ae60;font-weight:bold">완료</span>'
+            if st == "success" else
+            '<span style="color:#c0392b;font-weight:bold" title="' + _html.escape(str(em or "")) + '">실패</span>'
+        )
+        return (
+            f'<tr>'
+            f'<td style="padding:6px 10px">{(rat or "")[:16]}</td>'
+            f'<td style="padding:6px 10px">{trg_badge}</td>'
+            f'<td style="padding:6px 10px;text-align:right">{fc if fc is not None else "-"}</td>'
+            f'<td style="padding:6px 10px;text-align:right">{ec if ec is not None else "-"}</td>'
+            f'<td style="padding:6px 10px;text-align:right">{rc if rc is not None else "-"}</td>'
+            f'<td style="padding:6px 10px;text-align:right">{f"{el:.1f}초" if el else "-"}</td>'
+            f'<td style="padding:6px 10px">{st_html}</td>'
+            f'</tr>'
+        )
+
+    rows_html = "".join(_row_html(r) for r in rows) or \
+        '<tr><td colspan="7" style="padding:12px;color:#888;text-align:center">크롤링 이력이 없습니다.</td></tr>'
+
+    nav_parts = []
+    if page > 1:
+        nav_parts.append(f'<a href="/admin/crawl-logs?page={page-1}">&laquo; 이전</a>')
+    for p in range(1, total_pages + 1):
+        if abs(p - page) <= 2 or p == 1 or p == total_pages:
+            if p == page:
+                nav_parts.append(f'<b style="padding:4px 8px;background:#1f3a5f;color:#fff;border-radius:4px">{p}</b>')
+            else:
+                nav_parts.append(f'<a href="/admin/crawl-logs?page={p}" style="padding:4px 8px">{p}</a>')
+        elif nav_parts and nav_parts[-1] != "...":
+            nav_parts.append("...")
+    if page < total_pages:
+        nav_parts.append(f'<a href="/admin/crawl-logs?page={page+1}">다음 &raquo;</a>')
+    nav_html = f'<div style="text-align:center;margin:16px 0;font-size:13px">{" ".join(nav_parts)}</div>' if total_pages > 1 else ""
+
+    return f"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">
+<title>크롤링 로그 — 로마드(LOMAD)</title>
+<style>
+ body{{font-family:sans-serif;max-width:900px;margin:24px auto;padding:0 16px;color:#222}}
+ h2{{color:#1f3a5f}} a{{color:#2456a6;text-decoration:none}}
+ table{{border-collapse:collapse;width:100%;margin:8px 0;font-size:13px}}
+ th,td{{border:1px solid #dde3e9;text-align:left;vertical-align:middle}}
+ th{{background:#1f3a5f;color:#fff;padding:8px 10px}} tr:nth-child(even) td{{background:#f7f9fb}}
+</style></head><body>
+<h2>크롤링 실행 로그</h2>
+{_admin_nav('settings')}
+<p style="font-size:12px;color:#888">전체 {total}건 · 페이지 {page}/{total_pages}
+ &nbsp; <a href="/admin/settings?tab=crawl">&larr; 챗봇 설정으로</a></p>
+{nav_html}
+<table>
+<tr>
+ <th>실행 시각</th><th>방식</th><th style="text-align:right">FAQ</th>
+ <th style="text-align:right">임베딩</th><th style="text-align:right">RAG</th>
+ <th style="text-align:right">소요</th><th>상태</th>
+</tr>
+{rows_html}
+</table>
+{nav_html}
+{toast_html()}</body></html>"""
 
 
 @app.get("/admin/batch-extract", response_class=HTMLResponse)
@@ -4616,7 +5451,7 @@ async def admin_sync_prices():
  <button class="btn" style="margin-top:8px">수동 적용</button>
 </form>
 
-<p style="margin-top:24px"><a href="/admin">&larr; 대시보드</a> &nbsp;·&nbsp; <a href="/admin/prompt">프롬프트 관리</a></p>
+<p style="margin-top:24px"><a href="/admin">&larr; 대시보드</a> &nbsp;·&nbsp; <a href="/admin/settings?tab=prompt">프롬프트 관리</a></p>
 {toast_html()}</body></html>"""
 
 
@@ -4850,7 +5685,7 @@ async def admin_prompt_save(prompt: str = Form(...)):
     # prompt.txt 파일에도 동기화
     with open("prompt.txt", "w", encoding="utf-8") as f:
         f.write(prompt)
-    return redirect_with_msg("/admin/prompt", "프롬프트 저장 완료")
+    return redirect_with_msg("/admin/settings?tab=prompt", "프롬프트 저장 완료")
 
 
 @app.post("/admin/prompt/rag-save")
@@ -4866,7 +5701,7 @@ async def admin_rag_prompt_save(rag_prompt: str = Form(...)):
     # prompt_rag.txt 파일에도 동기화
     with open("prompt_rag.txt", "w", encoding="utf-8") as f:
         f.write(rag_prompt)
-    return redirect_with_msg("/admin/prompt", "RAG 프롬프트 저장 완료")
+    return redirect_with_msg("/admin/settings?tab=prompt", "RAG 프롬프트 저장 완료")
 
 
 @app.get("/admin", response_class=HTMLResponse)
@@ -4990,8 +5825,8 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1)):
 </style></head><body>
 <a class="refresh" href="/admin">↻ 새로고침</a>
 <h2>상담 관리자 대시보드</h2>
-<p><a href="/admin/faq">⚙ FAQ 관리</a> &nbsp;·&nbsp; <a href="/admin/prompt">⚙ 프롬프트</a> &nbsp;·&nbsp;
-<a href="/admin/sync-prices">⚙ 가격 동기화</a> &nbsp;·&nbsp; <a href="/admin/rag-settings">⚙ RAG 설정</a> &nbsp;·&nbsp; <a href="/admin/batch-extract">⚙ Q&A 추출</a> &nbsp;·&nbsp; <a href="/admin/synonyms/manage">⚙ 동의어</a> &nbsp;·&nbsp; <a href="/admin/qa-analysis">⚙ 품질 분석</a></p>
+{_admin_nav('dashboard')}
+<p><a href="/admin/sync-prices">⚙ 가격 동기화</a> &nbsp;·&nbsp; <a href="/admin/batch-extract">⚙ Q&A 추출</a> &nbsp;·&nbsp; <a href="/admin/crawl-logs">⚙ 크롤링 로그</a></p>
 <div class="cards">
  <div class="card" onclick="location.href='/admin/history/messages'"><div class="n">{total}</div><div class="l">총 질문 수</div></div>
  <div class="card" onclick="location.href='/admin/history/users'"><div class="n">{users}</div><div class="l">상담 고객 수</div></div>
@@ -5013,7 +5848,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1)):
    <div class="l">FULL 모드 비용</div></div>
 </div>
 <p style="font-size:12px;color:#888">
- * 현재 모델: {active_model} · 모델별 단가 적용. <a href="/admin/prompt">모델 변경</a>
+ * 현재 모델: {active_model} · 모델별 단가 적용. <a href="/admin/settings?tab=chatbot">모델 변경</a>
  · 실제 청구액은 console.anthropic.com에서 확인하세요.</p>
 
 <h3>📞 리드 (전화번호 남긴 고객) — {len(leads)}건</h3>
@@ -6116,6 +6951,7 @@ async def admin_qa_analysis(request: Request):
 </style></head><body>
 <p><a href="/admin">&larr; 대시보드</a></p>
 <h2>상담 품질 분석</h2>
+{_admin_nav('analysis')}
 <p class="info">상담사 CSV를 업로드하면 챗봇 답변과 비교하여 품질을 분석합니다.</p>
 
 <form action="/admin/qa-analysis/run" method="post" enctype="multipart/form-data" id="qaForm">

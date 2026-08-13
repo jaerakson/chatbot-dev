@@ -1,5 +1,63 @@
 # PROGRESS.md
 
+## 2026-08-13 (작업 PC: 집) — 관리자 페이지 전면 재구성
+
+- 브랜치: main
+- 완료: **관리자 페이지 전면 재구성** (app.py 단일 파일)
+  - `_admin_nav(active)` 헬퍼 함수 추가 — 모든 admin 페이지 공통 상단 네비
+  - `/admin`, `/admin/faq`, `/admin/qa-analysis` 상단에 nav 주입
+  - `/admin/faq` — 동의어 4번째 탭 추가 (`?tab=synonyms` or `#synonyms`)
+    - 동의어 빌드/추가/삭제/저장 JS 함수 통합
+  - `/admin/settings` 신설 — 4탭 통합 페이지 (chatbot/crawl/prompt/api)
+    - 챗봇설정: 검색모드, 비용한도, 채널톡시간, 모델, 임계값, 인덱스
+    - 크롤링: 스케줄, 수동실행, 최근 로그 3건 + 전체로그 링크
+    - 프롬프트: FULL/RAG 모드 textarea (기존 /admin/prompt 통합)
+    - API·보안: API키 관리 + 패스워드 변경 (신규)
+  - `/admin/rag-settings` → 301 → `/admin/settings`
+  - `/admin/prompt` → 301 → `/admin/settings?tab=prompt`
+  - `/admin/synonyms/manage` → 301 → `/admin/faq?tab=synonyms`
+  - `/admin/crawl-logs` 신설 — 크롤링 로그 전용 페이지 (페이지네이션 50건)
+  - `POST /admin/settings/save-password` 신설 — 패스워드 변경
+  - `login_submit()` — DB 우선(`web_password` setting), fallback `.env WEB_PASSWORD`
+  - 모든 `redirect_with_msg` URL `/admin/rag-settings` → `/admin/settings?tab=*` 교체
+- 현재 상태: 구현 완료, 문법 검사 통과 (OK)
+- 다음 할 일: 브라우저에서 4탭 렌더링 확인, 301 redirect 확인, 패스워드 변경 테스트
+- 푸시 여부: 미완료
+- 관련 파일: app.py
+
+## 2026-08-13 (작업 PC: 집)
+
+- 브랜치: main
+- 완료: **자동 크롤링 스케줄러** 구현 (app.py)
+  - `import asyncio` 추가
+  - 전역 변수: `_CRAWL_IN_PROGRESS`, `_AUTO_CRAWL_LAST_TS`
+  - `_do_crawl_inner()` 추출 (기존 700줄 admin_faq_crawl_run 내부 로직)
+  - `_run_crawl_job()` 래퍼 (try/finally로 _CRAWL_IN_PROGRESS 보장)
+  - `admin_faq_crawl_run()` 단순화 (`asyncio.to_thread` 기반, 중복 방지)
+  - `encode_missing()` thread-safety: `with _EMBED_LOCK:` 적용
+  - `_get_auto_crawl_start_hour()` + `_auto_crawl_loop()` 스케줄러
+  - startup에 `threading.Thread(target=_auto_crawl_loop, daemon=True)` 기동
+  - `/admin/rag-settings` UI: 자동 크롤링 섹션 추가 (ON/OFF, offset, interval)
+  - `POST /admin/settings/save-auto-crawl` 엔드포인트
+  - settings 키: `auto_crawl_enabled`, `auto_crawl_offset_hours`, `auto_crawl_interval_hours`, `auto_crawl_last_result`
+- 현재 상태: 구현 완료, 검증 완료
+  - 문법 검사 통과 (SYNTAX OK)
+  - 서버 기동 확인 (HTTP 303)
+  - `POST /admin/settings/save-auto-crawl` 동작 확인
+  - DB 저장 확인: auto_crawl_enabled=1, offset=1, interval=2
+  - `/admin/rag-settings` UI에 자동 크롤링 섹션 4건 렌더링 확인
+- 추가 구현: **크롤링 실행 로그 UI** (crawl_logs 테이블 + 크롤링 탭 이력 표시)
+  - `crawl_logs` 테이블 신설 (run_at, trigger, faq_cnt, embed_cnt, rag_cnt, elapsed_sec, status, error_msg)
+  - `ensure_crawl_logs_table()` startup에서 자동 생성
+  - `_do_crawl_inner(trigger)` 파라미터 추가 + 성공/실패 로그 INSERT
+  - 수동/자동 크롤링 에러 시 error_msg 로그 기록
+  - 크롤링 탭 UI: `<details>` 접기/펼치기로 최근 20건 표시 (시각, 방식배지, FAQ/임베딩/RAG건수, 소요시간, 상태)
+  - RAG 반영 건수: `reload_index()` 직후 `len(INDEX["ids"])` 캡처
+- 검증: crawl_logs 테이블 생성 확인, UI 렌더링 확인
+- 다음 할 일: 수동 크롤링 1회 실행 후 이력 테이블에 기록 확인
+- 관련 파일: app.py (L72-73, L226, L2283, L2986-3050, L3590-3595, L3714-3737, L3873-3893)
+- 푸시 여부: 미푸시
+
 ## 2026-08-11 (작업 PC: 집)
 
 ### 채널톡 봇 응답 개선: prefix 롤백 + extra_system 인프라 추가
