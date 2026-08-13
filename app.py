@@ -575,7 +575,6 @@ def _admin_nav(active: str = "") -> str:
         ("faq",      "/admin/faq",        "FAQ 관리"),
         ("settings", "/admin/settings",   "챗봇 설정"),
         ("analysis", "/admin/qa-analysis","품질 분석"),
-        ("dashboard","/admin",            "대시보드"),
     ]
     links = ""
     for key, url, label in items:
