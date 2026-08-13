@@ -1,5 +1,28 @@
 # PROGRESS.md
 
+## 2026-08-13 (작업 PC: 집) — admin 페이징/검색 + 패스워드 해싱
+
+- 브랜치: main
+- 완료:
+  1. **패스워드 SHA-256+salt 해싱** (Critical 보안)
+     - `_hash_password()`, `_verify_password()`, `_is_hashed_password()` 헬퍼 추가
+     - `login_submit()`: 해시/평문 양쪽 지원 + 평문 로그인 시 자동 해시 마이그레이션
+     - `admin_save_password()`: 새 패스워드 해시 저장, salt를 `web_password_salt` key에 분리 저장
+     - 추가 import: `hmac`, `quote_plus`
+  2. **6개 admin 페이지 검색 기능 추가**
+     - `/admin` 대시보드 — `csearch` 파라미터, 상담목록 user_id/chat_name 필터링
+     - `/admin/history/messages` — `search` 파라미터, user_id/content 검색
+     - `/admin/history/users` — `search` 파라미터, user_id/chat_name 검색
+     - `/admin/history/leads` — `search` 파라미터, user_id/phone/context 검색
+     - `/admin/history/usage` — `search` 파라미터, user_id 검색 (요약 테이블은 전체 유지)
+     - `/admin/batch-extract/pending` — `search` 파라미터, question/answer 검색
+  3. `_search_form()` 공통 검색 폼 헬퍼 추가
+  - QA: 21 PASS / 0 FAIL / 1 SKIP (서버 테스트 수동 skip)
+- 현재 상태: 구현+검증 완료, 구문 OK
+- 다음 할 일: 브라우저에서 검색 동작 확인 + 패스워드 변경 후 재로그인 테스트
+- 푸시 여부: 미완료
+- 관련 파일: app.py, _workspace/qa_report.md
+
 ## 2026-08-13 (작업 PC: 집) — 관리자 페이지 전면 재구성
 
 - 브랜치: main

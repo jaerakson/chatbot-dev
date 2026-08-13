@@ -25,6 +25,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import anthropic
 import hashlib
+import hmac
 import numpy as np
 from cryptography.fernet import Fernet
 from dotenv import load_dotenv
@@ -164,7 +165,18 @@ async def login_submit(request: Request):
     next_url = form.get("next") or "/"
     if not next_url.startswith("/"):
         next_url = "/"
-    if pwd == (get_setting("web_password") or WEB_PASSWORD):
+    stored_pw = get_setting("web_password") or WEB_PASSWORD
+    salt = get_setting("web_password_salt") or ""
+    authenticated = False
+    if _is_hashed_password(stored_pw) and salt:
+        authenticated = _verify_password(pwd, stored_pw, salt)
+    else:
+        authenticated = (pwd == stored_pw)
+        if authenticated and stored_pw:
+            new_hash, new_salt = _hash_password(pwd)
+            set_setting("web_password", new_hash)
+            set_setting("web_password_salt", new_salt)
+    if authenticated:
         resp = RedirectResponse(next_url, status_code=303)
         resp.set_cookie(_SESSION_COOKIE, _SESSION_TOKEN,
                         max_age=86400 * 7, httponly=True, samesite="lax")
@@ -493,7 +505,7 @@ function showToast(text, type){
 }
 </script>"""
 
-from urllib.parse import urlencode, urlparse, parse_qs, urlunparse, quote
+from urllib.parse import urlencode, urlparse, parse_qs, urlunparse, quote, quote_plus
 
 def redirect_with_msg(url: str, msg: str, msg_type: str = "success") -> RedirectResponse:
     """리다이렉트 URL에 토스트 메시지 파라미터를 추가."""
@@ -505,6 +517,24 @@ def redirect_with_msg(url: str, msg: str, msg_type: str = "success") -> Redirect
     new_query = urlencode(params, doseq=True)
     new_url = urlunparse(parsed._replace(query=new_query, fragment=fragment))
     return RedirectResponse(new_url, status_code=303)
+
+def _hash_password(password: str, salt: str = None):
+    """패스워드를 SHA-256+salt로 해싱. (hash_hex, salt_hex) 반환."""
+    if salt is None:
+        salt = _secrets.token_hex(16)
+    h = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+    return h, salt
+
+def _verify_password(password: str, stored_hash: str, salt: str) -> bool:
+    """입력 패스워드가 저장된 해시와 일치하는지 검증 (타이밍 공격 방지)."""
+    h = hashlib.sha256((salt + password).encode("utf-8")).hexdigest()
+    return hmac.compare_digest(h, stored_hash)
+
+def _is_hashed_password(value: str) -> bool:
+    """64자 소문자 hex이면 해시된 것으로 간주 (SHA-256 출력)."""
+    if not value or len(value) != 64:
+        return False
+    return all(c in '0123456789abcdef' for c in value.lower())
 
 def paginate(items, page, per_page=PER_PAGE, base_url="", param_name="page", url_hash=""):
     """리스트를 페이징하고 네비게이션 HTML을 반환"""
@@ -552,6 +582,17 @@ def _admin_nav(active: str = "") -> str:
         style = "font-weight:bold;color:#1f3a5f" if active == key else "color:#2456a6"
         links += f'<a href="{url}" style="{style};text-decoration:none;margin-right:16px">{label}</a>'
     return f'<div style="border-bottom:2px solid #dde3e9;padding:10px 0;margin-bottom:20px">{links}</div>'
+
+def _search_form(action_url: str, q: str, placeholder: str = "검색어 입력") -> str:
+    esc_q = _html.escape(q)
+    reset = f'<a href="{action_url}" style="padding:6px 10px;color:#666;font-size:13px;text-decoration:none">초기화</a>' if q else ''
+    return (
+        f'<form method="get" action="{action_url}" style="display:inline-flex;gap:6px;margin-bottom:12px;align-items:center">'
+        f'<input type="text" name="search" value="{esc_q}" placeholder="{placeholder}"'
+        f' style="padding:6px 10px;border:1px solid #bbb;border-radius:5px;font-size:13px;width:220px">'
+        f'<button type="submit" style="padding:6px 14px;background:#1f3a5f;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:13px">검색</button>'
+        f'{reset}</form>'
+    )
 
 def load_faq_text() -> str:
     con = db()
@@ -4316,15 +4357,22 @@ async def admin_save_password(request: Request):
     current_pw = (form.get("current_password") or "").strip()
     new_pw     = (form.get("new_password") or "").strip()
     new_pw2    = (form.get("new_password2") or "").strip()
-    # 현재 패스워드 검증
+    # 현재 패스워드 검증 (해시/평문 양쪽 지원)
     stored_pw = get_setting("web_password") or WEB_PASSWORD
-    if current_pw != stored_pw:
-        return redirect_with_msg("/admin/settings?tab=api", "현재 패스워드가 올바르지 않습니다", "error")
+    salt = get_setting("web_password_salt") or ""
+    if _is_hashed_password(stored_pw) and salt:
+        if not _verify_password(current_pw, stored_pw, salt):
+            return redirect_with_msg("/admin/settings?tab=api", "현재 패스워드가 올바르지 않습니다", "error")
+    else:
+        if current_pw != stored_pw:
+            return redirect_with_msg("/admin/settings?tab=api", "현재 패스워드가 올바르지 않습니다", "error")
     if not new_pw:
         return redirect_with_msg("/admin/settings?tab=api", "새 패스워드를 입력해주세요", "error")
     if new_pw != new_pw2:
         return redirect_with_msg("/admin/settings?tab=api", "새 패스워드가 일치하지 않습니다", "error")
-    set_setting("web_password", new_pw)
+    new_hash, new_salt = _hash_password(new_pw)
+    set_setting("web_password", new_hash)
+    set_setting("web_password_salt", new_salt)
     return redirect_with_msg("/admin/settings?tab=api", "패스워드가 변경되었습니다")
 
 
@@ -5172,7 +5220,7 @@ async def admin_batch_extract_upload(file: UploadFile = File(...)):
 
 
 @app.get("/admin/batch-extract/pending", response_class=HTMLResponse)
-async def admin_batch_pending(page: int = Query(1)):
+async def admin_batch_pending(page: int = Query(1), search: str = Query("")):
     con = db()
     try:
         all_rows = con.execute(
@@ -5181,8 +5229,11 @@ async def admin_batch_pending(page: int = Query(1)):
     except sqlite3.OperationalError:
         all_rows = []
     con.close()
+    if search.strip():
+        _s = search.strip().lower()
+        all_rows = [r for r in all_rows if _s in str(r[1]).lower() or _s in str(r[2]).lower()]
 
-    rows, nav = paginate(all_rows, page, base_url="/admin/batch-extract/pending")
+    rows, nav = paginate(all_rows, page, base_url=f"/admin/batch-extract/pending?search={quote_plus(search)}")
 
     def esc(x):
         return _html.escape(str(x if x is not None else ""))
@@ -5220,6 +5271,7 @@ async def admin_batch_pending(page: int = Query(1)):
 </style></head><body>
 <h2>Q&A 승인 대기 ({len(all_rows)}건)</h2>
 <p>추출된 Q&A를 검토하고 승인/수정/삭제하세요. <b>승인한 항목만</b> 챗봇 응답에 사용됩니다.</p>
+{_search_form("/admin/batch-extract/pending", search, "질문 또는 답변 검색")}
 <div style="display:flex;gap:8px;margin:12px 0;flex-wrap:wrap">
  <form method="post" action="/admin/batch-extract/approve-all"
   onsubmit="return confirm('전체 {len(all_rows)}건을 일괄 승인할까요?')">
@@ -5705,7 +5757,7 @@ async def admin_rag_prompt_save(rag_prompt: str = Form(...)):
 
 
 @app.get("/admin", response_class=HTMLResponse)
-async def admin(lpage: int = Query(1), cpage: int = Query(1)):
+async def admin(lpage: int = Query(1), cpage: int = Query(1), csearch: str = Query("")):
     con = db()
     total = con.execute("SELECT COUNT(*) FROM messages WHERE role='user'").fetchone()[0]
     lead_cnt = con.execute("SELECT COUNT(*) FROM leads").fetchone()[0]
@@ -5765,10 +5817,14 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1)):
     for uid, model, in_t, out_t, cw, cr in user_usage:
         user_cost_map[uid] = user_cost_map.get(uid, 0) + calc_cost(model, in_t, out_t, cw, cr)
 
+    if csearch.strip():
+        _cs = csearch.strip().lower()
+        convos = [c for c in convos if _cs in c[0].lower() or _cs in (get_chat_name(c[0]) or '').lower()]
+
     def esc(x):
         return _html.escape(str(x if x is not None else ""))
 
-    paged_leads, lead_nav = paginate(leads, lpage, base_url=f"/admin?cpage={cpage}", param_name="lpage")
+    paged_leads, lead_nav = paginate(leads, lpage, base_url=f"/admin?cpage={cpage}&csearch={quote_plus(csearch)}", param_name="lpage")
     lead_rows = "".join(
         f"<tr><td>{esc(c)}</td><td><b>{esc(p)}</b></td><td>{esc(u)}</td><td>{esc(ctx)}</td>"
         f"<td style='white-space:nowrap'><a href='/?id={esc(u)}' class='viewbtn'>채팅하기</a> "
@@ -5802,7 +5858,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1)):
             f"<button class='delbtn'>삭제</button></form></td></tr>"
         )
 
-    paged_convos, convo_nav = paginate(convos, cpage, base_url=f"/admin?lpage={lpage}", param_name="cpage")
+    paged_convos, convo_nav = paginate(convos, cpage, base_url=f"/admin?lpage={lpage}&csearch={quote_plus(csearch)}", param_name="cpage")
     convo_rows = "".join(
         _convo_tr(u, last, cnt, hh) for u, last, cnt, hh in paged_convos
     ) or "<tr><td colspan=6 style='color:#888'>아직 상담 내역이 없습니다.</td></tr>"
@@ -5858,6 +5914,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1)):
 {lead_nav}
 
 <h3>💬 상담 목록 (고객별) — {len(convos)}건</h3>
+{_search_form("/admin", csearch, "고객ID 또는 이름 검색")}
 <form id='convoSelForm' method='post' action='/admin/convo/delete-selected'
  onsubmit="return confirm('선택한 고객의 상담 내역을 모두 삭제할까요?')"></form>
 <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
@@ -5913,13 +5970,16 @@ _HIST_FOOTER = f"""<p style="margin-top:24px"><a href="/admin">&larr; 대시보�
 
 
 @app.get("/admin/history/messages", response_class=HTMLResponse)
-async def hist_messages(page: int = Query(1)):
+async def hist_messages(page: int = Query(1), search: str = Query("")):
     con = db()
     all_rows = con.execute(
         "SELECT id, user_id, role, content, priority, created_at FROM messages ORDER BY id DESC"
     ).fetchall()
     con.close()
-    rows, nav = paginate(all_rows, page, base_url="/admin/history/messages")
+    if search.strip():
+        _s = search.strip().lower()
+        all_rows = [r for r in all_rows if _s in str(r[1]).lower() or _s in str(r[3]).lower()]
+    rows, nav = paginate(all_rows, page, base_url=f"/admin/history/messages?search={quote_plus(search)}")
 
     def esc(x):
         return _html.escape(str(x if x is not None else ""))
@@ -5935,7 +5995,8 @@ async def hist_messages(page: int = Query(1)):
         for mid, uid, role, content, pri, ts in rows
     ) or "<tr><td colspan=8 style='color:#888'>메시지가 없습니다.</td></tr>"
 
-    return (_HIST_STYLE.format(title=f"전체 메시지 ({len(all_rows)}건)")
+    return (_HIST_STYLE.format(title=f"전체 메시지 ({len(all_rows)}건)" + (f" — '{_html.escape(search)}' 검색 결과" if search else ""))
+        + _search_form("/admin/history/messages", search, "고객ID 또는 내용 검색")
         + f"""<form id='selDelForm' method='post' action='/admin/history/messages/delete-selected'
          onsubmit="return confirm('선택한 메시지를 삭제할까요?')"></form>
         <div style="display:flex;gap:8px;margin-bottom:12px;align-items:center">
@@ -6021,7 +6082,7 @@ async def hist_msg_delete_all():
 
 
 @app.get("/admin/history/users", response_class=HTMLResponse)
-async def hist_users(page: int = Query(1)):
+async def hist_users(page: int = Query(1), search: str = Query("")):
     con = db()
     rows = con.execute(
         """SELECT user_id, MIN(created_at) first, MAX(created_at) last, COUNT(*) cnt,
@@ -6038,6 +6099,9 @@ async def hist_users(page: int = Query(1)):
     except sqlite3.OperationalError:
         u_usage = []
     con.close()
+    if search.strip():
+        _s = search.strip().lower()
+        rows = [r for r in rows if _s in str(r[0]).lower() or _s in (get_chat_name(r[0]) or '').lower()]
     ucost_map = {}
     for uid, model, in_t, out_t, cw, cr in u_usage:
         ucost_map[uid] = ucost_map.get(uid, 0) + calc_cost(model, in_t, out_t, cw, cr)
@@ -6063,25 +6127,29 @@ async def hist_users(page: int = Query(1)):
             f"<button class='delbtn'>삭제</button></form></td></tr>"
         )
 
-    paged, nav = paginate(rows, page, base_url="/admin/history/users")
+    paged, nav = paginate(rows, page, base_url=f"/admin/history/users?search={quote_plus(search)}")
     trs = "".join(
         _user_tr(uid, first, last, cnt, qcnt, hh)
         for uid, first, last, cnt, qcnt, hh in paged
     ) or "<tr><td colspan=8 style='color:#888'>상담 고객이 없습니다.</td></tr>"
 
-    return (_HIST_STYLE.format(title=f"상담 고객 ({len(rows)}명)")
+    return (_HIST_STYLE.format(title=f"상담 고객 ({len(rows)}명)" + (f" — '{_html.escape(search)}' 검색 결과" if search else ""))
+        + _search_form("/admin/history/users", search, "고객ID 또는 이름 검색")
         + f"""{nav}<table><tr><th>고객ID</th><th>첫 상담</th><th>최근 상담</th><th>질문 수</th><th>총 메시지</th><th>중요</th><th>비용</th><th></th></tr>
         {trs}</table>{nav}""" + _HIST_FOOTER)
 
 
 @app.get("/admin/history/leads", response_class=HTMLResponse)
-async def hist_leads(page: int = Query(1)):
+async def hist_leads(page: int = Query(1), search: str = Query("")):
     con = db()
     all_rows = con.execute(
         "SELECT id, created_at, user_id, phone, context FROM leads ORDER BY id DESC"
     ).fetchall()
     con.close()
-    rows, nav = paginate(all_rows, page, base_url="/admin/history/leads")
+    if search.strip():
+        _s = search.strip().lower()
+        all_rows = [r for r in all_rows if _s in str(r[2]).lower() or _s in str(r[3]).lower() or _s in str(r[4]).lower()]
+    rows, nav = paginate(all_rows, page, base_url=f"/admin/history/leads?search={quote_plus(search)}")
 
     def esc(x):
         return _html.escape(str(x if x is not None else ""))
@@ -6097,10 +6165,11 @@ async def hist_leads(page: int = Query(1)):
         for lid, ts, uid, phone, ctx in rows
     ) or "<tr><td colspan=6 style='color:#888'>리드가 없습니다.</td></tr>"
 
-    return (_HIST_STYLE.format(title=f"전화번호 수집 ({len(all_rows)}건)")
+    return (_HIST_STYLE.format(title=f"전화번호 수집 ({len(all_rows)}건)" + (f" — '{_html.escape(search)}' 검색 결과" if search else ""))
         + f"""<form method='post' action='/admin/history/leads/delete-all'
         onsubmit="return confirm('전체 리드를 삭제할까요?')">
         <button class='delall'>전체 삭제</button></form>
+        {_search_form("/admin/history/leads", search, "전화번호 또는 고객ID 검색")}
         {nav}
         <table><tr><th>#</th><th>시각</th><th>고객ID</th><th>전화번호</th><th>남긴 내용</th><th></th></tr>
         {trs}</table>{nav}""" + _HIST_FOOTER)
@@ -6155,7 +6224,7 @@ async def hist_important(page: int = Query(1)):
 
 
 @app.get("/admin/history/usage", response_class=HTMLResponse)
-async def hist_usage(page: int = Query(1)):
+async def hist_usage(page: int = Query(1), search: str = Query("")):
     con = db()
     try:
         rows = con.execute(
@@ -6245,7 +6314,11 @@ async def hist_usage(page: int = Query(1)):
             f"<td><b>₩{mcost * get_usd_to_krw():,.0f}</b> (${mcost:.4f})</td></tr>"
         )
 
-    paged_rows, detail_nav = paginate(rows, page, base_url="/admin/history/usage")
+    detail_rows = rows
+    if search.strip():
+        _s = search.strip().lower()
+        detail_rows = [r for r in rows if _s in str(r[1]).lower()]
+    paged_rows, detail_nav = paginate(detail_rows, page, base_url=f"/admin/history/usage?search={quote_plus(search)}")
 
     def _usage_tr(uid, user, model, in_t, out_t, ts, cw, cr, mode):
         esc_user = esc(user)
@@ -6283,10 +6356,11 @@ async def hist_usage(page: int = Query(1)):
         <table><tr><th>고객ID</th><th>호출 수</th><th>입력 토큰</th><th>출력 토큰</th><th>비용</th><th>첫 사용</th><th>마지막 사용</th></tr>
         {user_trs}</table>
 
-        <h3>전체 상세 기록</h3>
+        <h3>전체 상세 기록 ({len(detail_rows)}건)</h3>
         <form method='post' action='/admin/history/usage/delete-all'
         onsubmit="return confirm('전체 사용 기록을 삭제할까요?')">
         <button class='delall'>전체 삭제</button></form>
+        {_search_form("/admin/history/usage", search, "고객ID 검색")}
         {detail_nav}
         <table><tr><th>#</th><th>시각</th><th>고객ID</th><th>모델</th><th>입력</th><th>출력</th><th>캐시W</th><th>캐시R</th><th>모드</th><th></th></tr>
         {detail_trs}</table>{detail_nav}""" + _HIST_FOOTER)
@@ -6951,7 +7025,7 @@ async def admin_qa_analysis(request: Request):
 </style></head><body>
 <p><a href="/admin">&larr; 대시보드</a></p>
 <h2>상담 품질 분석</h2>
-{_admin_nav('analysis')}
+%s
 <p class="info">상담사 CSV를 업로드하면 챗봇 답변과 비교하여 품질을 분석합니다.</p>
 
 <form action="/admin/qa-analysis/run" method="post" enctype="multipart/form-data" id="qaForm">
@@ -7002,7 +7076,7 @@ document.getElementById('qaForm').addEventListener('submit', function(e) {
   document.getElementById('submitBtn').textContent = '분석 중...';
 });
 </script>
-%s</body></html>""" % (batch_rows, usd_to_krw_val, toast_html())
+%s</body></html>""" % (_admin_nav('analysis'), batch_rows, usd_to_krw_val, toast_html())
     return page_html
 
 
