@@ -609,12 +609,12 @@ def _admin_nav(active: str = "") -> str:
         f'<div>{links}</div><div>{logout_link}</div></div>'
     )
 
-def _search_form(action_url: str, q: str, placeholder: str = "검색어 입력") -> str:
+def _search_form(action_url: str, q: str, placeholder: str = "검색어 입력", param_name: str = "search") -> str:
     esc_q = _html.escape(q)
     reset = f'<a href="{action_url}" style="padding:6px 10px;color:#666;font-size:13px;text-decoration:none">초기화</a>' if q else ''
     return (
         f'<form method="get" action="{action_url}" style="display:inline-flex;gap:6px;margin-bottom:12px;align-items:center">'
-        f'<input type="text" name="search" value="{esc_q}" placeholder="{placeholder}"'
+        f'<input type="text" name="{param_name}" value="{esc_q}" placeholder="{placeholder}"'
         f' style="padding:6px 10px;border:1px solid #bbb;border-radius:5px;font-size:13px;width:220px">'
         f'<button type="submit" style="padding:6px 14px;background:#1f3a5f;color:#fff;border:none;border-radius:5px;cursor:pointer;font-size:13px">검색</button>'
         f'{reset}</form>'
@@ -6259,7 +6259,7 @@ async def admin(lpage: int = Query(1), cpage: int = Query(1), csearch: str = Que
 {lead_nav}
 
 <h3>💬 상담 목록 (고객별) — {len(convos)}건</h3>
-{_search_form("/admin", csearch, "고객ID 또는 이름 검색")}
+{_search_form("/admin", csearch, "고객ID 또는 이름 검색", param_name="csearch")}
 <form id='convoSelForm' method='post' action='/admin/convo/delete-selected'
  onsubmit="return confirm('선택한 고객의 상담 내역을 모두 삭제할까요?')"></form>
 <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
